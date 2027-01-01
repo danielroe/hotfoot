@@ -27,16 +27,16 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           pkg_version="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
-          main_version="$(sed -n 's/^const VERSION: str = "\([^"]*\)".*/\1/p' main.blood | head -n 1)"
+          main_version="$(sed -n 's/^const VERSION: str = "\([^"]*\)".*/\1/p' src/main.blood | head -n 1)"
           blood_version="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
 
           if [ -z "$pkg_version" ] || [ -z "$main_version" ] || [ -z "$blood_version" ]; then
-            echo "::error::Failed to read version or toolchain from package.blood / main.blood"
+            echo "::error::Failed to read version or toolchain from package.blood / src/main.blood"
             exit 1
           fi
 
           if [ "$pkg_version" != "$main_version" ]; then
-            echo "::error::Version mismatch: package.blood has $pkg_version, main.blood has $main_version"
+            echo "::error::Version mismatch: package.blood has $pkg_version, src/main.blood has $main_version"
             exit 1
           fi
 
