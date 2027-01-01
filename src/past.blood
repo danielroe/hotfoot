@@ -21,6 +21,7 @@ pub fn App.heard_more(mut a: App, ok: bool, stdout: str) needs { std.sys.Process
     for c in hotfoot.repo.parse_commits(stdout) {
         let older = c.clone()
         older.ahead = last.ahead
+        older.beneath = last.beneath
         older.unpushed = last.unpushed
         a.repo.commits.push(older)
     }

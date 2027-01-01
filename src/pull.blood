@@ -185,6 +185,8 @@ priv fn App.pull_queries(a: App) -> Vec<Vec<str>> needs { std.sys.Process } {
     let out: Vec<Vec<str>> = []
     for s in selectors(Tracking { branch: a.repo.branch.clone(), merge, owner: owner_of(address), home }) { out.push(["gh", "pr", "view", s.clone(), "--json", FIELDS.clone()]) }
     let at = a.repo.commits.find_index({ c => c.ahead && c.pushed() }) ?? 0
+    // Those of the branches under this one are in other pull requests.
+    if a.repo.under.len() > 0 && at >= a.repo.under[0].at { at = 0 }
     if at < a.repo.commits.len() && a.repo.commits[at].ahead {
         out.push(["gh", "pr", "list", "--state", "all", "--search", "${a.repo.commits[at].hash}", "--json", FIELDS.clone(), "--jq", ".[0] // empty"])
     }
@@ -267,15 +269,16 @@ pub fn App.forget_pull(mut a: App) {
 pub fn App.hint(a: App) -> hotfoot.repo.Hint {
     let conflicts_key = if a.repo.conflicts_known { a.conflict_key() } else { "" }
     let conflicts = if conflicts_key.len() > 0 { a.repo.conflicts.clone() } else { [] }
-    let .Some(p) = a.pull_request else { return hotfoot.repo.Hint { depth: a.depth, conflicts_key, conflicts, check_conflicts: false } }
-    if a.repo.trunk.len() == 0 { return hotfoot.repo.Hint { depth: a.depth, conflicts_key, conflicts, check_conflicts: false } }
+    let family = a.repo.family.clone()
+    let .Some(p) = a.pull_request else { return hotfoot.repo.Hint { family, depth: a.depth, conflicts_key, conflicts, check_conflicts: false } }
+    if a.repo.trunk.len() == 0 { return hotfoot.repo.Hint { family, depth: a.depth, conflicts_key, conflicts, check_conflicts: false } }
     let base = "${a.repo.trunk.split("/")[0]}/${p.base}"
     // GitHub takes a while to name a commit that was pushed from here.
     let head = if a.pushed.len() > 0 && p.head == a.pushed_over { a.pushed.clone() } else { p.head.clone() }
     if p.state == "OPEN" {
-        hotfoot.repo.Hint { base, name: p.source(), head, depth: a.depth, conflicts_key, conflicts, check_conflicts: false }
+        hotfoot.repo.Hint { base, family, name: p.source(), head, depth: a.depth, conflicts_key, conflicts, check_conflicts: false }
     } else {
-        hotfoot.repo.Hint { base, depth: a.depth, conflicts_key, conflicts, check_conflicts: false }
+        hotfoot.repo.Hint { base, family, depth: a.depth, conflicts_key, conflicts, check_conflicts: false }
     }
 }
 

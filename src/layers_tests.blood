@@ -1,0 +1,432 @@
+/// Stacks without `gh stack`: what counts as one, putting it back in line, and pushing it.
+namespace hotfoot.layers_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn commit(dir: str, name: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    hotfoot.history_tests.commit(dir, "$name.txt", "$name\n", name)?
+}
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.press(mut a, keys)? }
+
+priv fn question(a: hotfoot.app.App) -> str { hotfoot.history_tests.question(a) }
+
+priv fn own(work: str, range: str) -> str needs { std.sys.Process } { hotfoot.history_tests.subjects(work, range) }
+
+priv fn stack(a: hotfoot.app.App) -> str {
+    let .Some(s) = a.repo.stack else { return "" }
+    let out: Vec<str> = []
+    for b in s.branches { out.push("${b.branch}${if b.stale { "!" } else { "" }}") }
+    std.text.join(out, " ")
+}
+
+priv fn grow(work: str, branch: str, from: str, names: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = git(work, ["switch", "--quiet", "--no-track", "-c", "$branch", "$from"])
+    for n in names { commit(work, n)? }
+}
+
+/// Branches low, mid and top on each other, seen from mid.
+priv fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    grow(work, "low", "origin/main", ["l1"])?
+    grow(work, "mid", "low", ["m1", "m2"])?
+    grow(work, "top", "mid", ["t1"])?
+    let _ = git(work, ["switch", "--quiet", "mid"])
+    let a = hotfoot.app.App.new(work)
+    a.refresh()
+    a
+}
+
+test "a copy kept for safety is not a layer, and stays where it is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        for b in ["low", "mid", "top"] { let _ = git(work, ["branch", "$b-old", "$b"]) }
+        let copies = git(work, ["rev-parse", "low-old", "mid-old", "top-old"])
+        a.refresh()
+        assert stack(a) == "low mid top" && a.repo.forks.len() == 0
+        hotfoot.history_tests.elsewhere(t.path(), "main", "theirs.txt", "x\n")?
+        for (subject, keys) in [("m2", "r!\n"), ("l1", "r!\n"), ("m1", " k "), ("m1", "kk "), ("m1", "dy"), ("", "uy")] {
+            if subject.len() > 0 { hotfoot.history_tests.select(mut a, if a.repo.commits.find_index({ c => c.subject == subject }) is .Some(_) { subject } else { "$subject!" }) }
+            press(mut a, keys)?
+            assert !a.failed && stack(a) == "low mid top" && a.repo.forks.len() == 0
+            assert git(work, ["rev-parse", "low-old", "mid-old", "top-old"]) == copies
+        }
+    }
+}
+
+test "every branch on this one follows, also when there is more than one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        grow(work, "side", "mid", ["s1"])?
+        grow(work, "side-top", "side", ["s2"])?
+        grow(work, "beside", "low", ["b1"])?
+        let _ = git(work, ["switch", "--quiet", "mid"])
+        a.refresh()
+        assert stack(a) == "low mid" && a.repo.forks == ["side", "top"]
+        assert a.lines.find_index({ l => l is .Heading(t) && t == "side, top: each on this branch" }) is .Some(_)
+        let was = git(work, ["for-each-ref", "refs/heads"])
+        hotfoot.history_tests.select(mut a, "l1")
+        press(mut a, "r!\n")?
+        assert !a.failed && own(work, "origin/main..top") == "t1,m2,m1,l1!" && own(work, "origin/main..side-top") == "s2,s1,m2,m1,l1!" && own(work, "origin/main..beside") == "b1,l1!"
+        hotfoot.history_tests.select(mut a, "m2")
+        press(mut a, "wbside\n")?
+        assert a.failed && a.message.starts_with("More than one branch is on this one")
+        press(mut a, "zy")?
+        assert git(work, ["for-each-ref", "refs/heads"]) == was
+    }
+}
+
+test "branches that were left behind by the same one come back together" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        grow(work, "side", "low", ["s1"])?
+        let _ = git(work, ["switch", "--quiet", "low"])
+        commit(work, "l2")?
+        a.refresh()
+        assert a.left_below() == ["mid", "side"]
+        press(mut a, "sb")?
+        assert a.message == "Restacked mid, side, top"
+        assert own(work, "low..side") == "s1" && own(work, "low..mid") == "m2,m1" && own(work, "mid..top") == "t1"
+    }
+}
+
+test "a commit made under a branch leaves it behind, which s b puts right and z takes back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let top = git(work, ["rev-parse", "top"])
+        std.sys.write_text("$work/a.txt", "more\n")?
+        a.refresh()
+        press(mut a, "cm3\n")?
+        assert git(work, ["rev-parse", "top"]) == top && stack(a) == "low mid top!"
+        assert a.nudge() == "s put top back on top   z undo"
+        press(mut a, "sb")?
+        assert a.message == "Restacked top" && stack(a) == "low mid top" && own(work, "mid..top") == "t1" && own(work, "low..mid") == "m3,m2,m1"
+        press(mut a, "zy")?
+        assert git(work, ["rev-parse", "top"]) == top && stack(a) == "low mid top!"
+    }
+}
+
+test "a branch that was rewritten outside hotfoot still has the ones on it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "low"])
+        let _ = git(work, ["commit", "--quiet", "--amend", "-m", "l1!"])
+        let _ = git(work, ["switch", "--quiet", "mid"])
+        let _ = git(work, ["commit", "--quiet", "--amend", "-m", "m2!"])
+        a.refresh()
+        assert stack(a) == "low mid! top!" && a.repo.base == "low"
+        press(mut a, "uy")?
+        assert a.message == "Restacked mid, top" && stack(a) == "low mid top"
+        assert own(work, "origin/main..top") == "t1,m2!,m1,l1!" && git(work, ["branch", "--show-current"]) == "mid"
+    }
+}
+
+test "u takes the whole stack to where main is now, without gh" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        hotfoot.history_tests.elsewhere(t.path(), "main", "theirs.txt", "x\n")?
+        std.sys.write_text("$work/a.txt", "not committed\n")?
+        a.refresh()
+        press(mut a, "u")?
+        assert question(a).starts_with("Fetch origin/main and restack all 3 branches on it?")
+        press(mut a, "y")?
+        assert !a.failed && own(work, "origin/main..top") == "t1,m2,m1,l1" && git(work, ["rev-parse", "low~1"]) == git(work, ["rev-parse", "origin/main"])
+        assert git(work, ["status", "--porcelain"]) == " M a.txt" && git(work, ["branch", "--show-current"]) == "mid"
+    }
+}
+
+test "a conflict further up can be resolved in a rebase, and everything is in line then" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "top"])
+        hotfoot.history_tests.commit(work, "m2.txt", "other\n", "t2")?
+        grow(work, "last", "top", ["z1"])?
+        let _ = git(work, ["switch", "--quiet", "mid"])
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "m2")
+        press(mut a, "dy")?
+        assert question(a).ends_with("\"t2\" conflicts in m2.txt. Switch to last and resolve that?")
+        press(mut a, "y")?
+        assert a.repo.operation == .Rebase
+        std.sys.write_text("$work/m2.txt", "other\n")?
+        let _ = git(work, ["add", "m2.txt"])
+        a.refresh()
+        press(mut a, "mc")?
+        assert !a.failed && a.repo.operation == .None && a.repo.branch == "last"
+        assert stack(a) == "low mid top last" && own(work, "mid..top") == "t2,t1" && own(work, "top..last") == "z1"
+    }
+}
+
+test "a conflict in this branch is resolved here, and the ones on it follow after that" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "low"])
+        hotfoot.history_tests.commit(work, "m2.txt", "low\n", "l2")?
+        let _ = git(work, ["switch", "--quiet", "mid"])
+        a.refresh()
+        assert stack(a) == "low mid! top"
+        press(mut a, "uy")?
+        assert question(a) == "Nothing was restacked, but mid needs a restack: \"m2\" conflicts in m2.txt. Resolve that in a rebase?"
+        press(mut a, "y")?
+        std.sys.write_text("$work/m2.txt", "both\n")?
+        let _ = git(work, ["add", "m2.txt"])
+        a.refresh()
+        press(mut a, "mc")?
+        assert !a.failed && stack(a) == "low mid top" && a.repo.branch == "mid"
+        assert own(work, "low..mid") == "m2,m1" && own(work, "mid..top") == "t1" && git(work, ["show", "top:m2.txt"]) == "both"
+    }
+}
+
+test "s p pushes what has changed of the stack at once, and names what others would lose" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let remote = "${t.path()}/remote"
+        let a = start(t.path())?
+        press(mut a, "sp")?
+        assert question(a) == "Push low, mid and top?"
+        press(mut a, "y")?
+        assert a.message == "Pushed the stack" && git(remote, ["rev-parse", "low", "mid", "top"]) == git(work, ["rev-parse", "low", "mid", "top"])
+        assert git(work, ["rev-parse", "--abbrev-ref", "top@{upstream}"]) == "origin/top"
+        press(mut a, "sp")?
+        assert a.message == "Every branch of this stack is pushed"
+
+        hotfoot.history_tests.select(mut a, "m2")
+        press(mut a, "r!\ny")?
+        press(mut a, "sp")?
+        assert question(a) == "Push mid and top by force? Only older versions of these commits go."
+        press(mut a, "y")?
+        assert !a.failed && git(remote, ["rev-parse", "top"]) == git(work, ["rev-parse", "top"])
+
+        hotfoot.history_tests.elsewhere(t.path(), "top", "theirs.txt", "x\n")?
+        let _ = git(work, ["fetch", "--quiet"])
+        commit(work, "m3")?
+        a.refresh()
+        press(mut a, "sb")?
+        if a.mode is .Confirm { .. } { press(mut a, "y")? }
+        press(mut a, "sp")?
+        assert question(a).starts_with("OVERWRITE what others pushed, with mid and top? \"from elsewhere\" would be gone from origin/top.")
+        let mid = git(remote, ["rev-parse", "mid"])
+        hotfoot.history_tests.elsewhere(t.path(), "top", "again.txt", "x\n")?
+        press(mut a, "y")?
+        assert a.failed && git(remote, ["rev-parse", "mid"]) == mid
+    }
+}
+
+test "a stack push sends what was asked about, also if a branch has moved since" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        press(mut a, "spy")?
+        hotfoot.history_tests.select(mut a, "m2")
+        press(mut a, "r!\ny")?
+        let top = git(work, ["rev-parse", "top"])
+        press(mut a, "sp")?
+        assert question(a).contains("by force")
+        let _ = git(work, ["branch", "--force", "top", "low"])
+        press(mut a, "y")?
+        assert git("${t.path()}/remote", ["rev-parse", "top"]) == top
+    }
+}
+
+test "a commit moved up from a lower branch takes what is beside it along" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "low"])
+        commit(work, "l2")?
+        let _ = git(work, ["switch", "--quiet", "mid"])
+        a.refresh()
+        press(mut a, "uy")?
+        grow(work, "beside", "low", ["b1"])?
+        let _ = git(work, ["switch", "--quiet", "mid"])
+        a.refresh()
+        let was = git(work, ["for-each-ref", "refs/heads"])
+        hotfoot.history_tests.select(mut a, "l1")
+        press(mut a, "wbtop\ny")?
+        assert !a.failed && own(work, "origin/main..top") == "t1,l1,m2,m1,l2" && own(work, "low..beside") == "b1" && own(work, "origin/main..low") == "l2"
+        press(mut a, "zy")?
+        assert git(work, ["for-each-ref", "refs/heads"]) == was
+    }
+}
+
+test "a branch that conflicts stays with those on it, and one beside it still follows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "--no-track", "-c", "side", "mid"])
+        hotfoot.history_tests.commit(work, "m2.txt", "other\n", "s1")?
+        grow(work, "side-top", "side", ["s2"])?
+        let stuck = git(work, ["rev-parse", "side", "side-top"])
+        let _ = git(work, ["switch", "--quiet", "mid"])
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "m2")
+        press(mut a, "dy")?
+        assert question(a).contains("side needs a restack")
+        press(mut a, "n")?
+        assert git(work, ["rev-parse", "side", "side-top"]) == stuck && own(work, "mid..top") == "t1" && own(work, "low..mid") == "m1"
+    }
+}
+
+test "release branches are what a stack is for, and never part of it" {
+    provide { std.sys.Host } {
+        for n in ["4.x", "v3", "3.20", "develop", "release", "minor", "release/2"] { assert hotfoot.lineage.lasting(n) }
+        for n in ["x", "fix/4.x", "4.x-fix", "v", "2fa", "main-nav"] { assert !hotfoot.lineage.lasting(n) }
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let _ = hotfoot.history_tests.start(t.path())?
+        grow(work, "4.x", "origin/main", ["r1", "r2"])?
+        let _ = git(work, ["push", "--quiet", "origin", "4.x"])
+        grow(work, "low", "4.x", ["l1"])?
+        grow(work, "top", "low", ["t1"])?
+        let a = hotfoot.app.App.new(work)
+        a.refresh()
+        let .Some(s) = a.repo.stack else { assert false; return }
+        assert s.open() == ["low", "top"] && s.on == "origin/4.x" && a.repo.base == "origin/4.x"
+        let release = git(work, ["rev-parse", "4.x"])
+        hotfoot.history_tests.elsewhere(t.path(), "4.x", "theirs.txt", "x\n")?
+        press(mut a, "uy")?
+        assert !a.failed && own(work, "origin/4.x..top") == "t1,l1" && git(work, ["rev-parse", "4.x"]) == release
+        let _ = git(work, ["switch", "--quiet", "4.x"])
+        a.refresh()
+        assert a.repo.stack is .None && a.repo.over.len() == 0
+    }
+}
+
+test "branches that GitHub protects or the settings name are not layers, unless all are protected" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let .Run { task, argv } = a.wants(.Protected) else { assert false; return }
+        assert argv[2].contains("gh api 'repos/{owner}/{repo}/branches?per_page=1&protected=false' --jq '.[].name'")
+        assert argv[2].ends_with("&& printf '%s\\n' \"$$free\" \"$$all\"")
+
+        let _ = a.finished(task, true, "\nlow\nmid\ntop\n", "")
+        assert stack(a) == "low mid top" && a.wants(.Protected) is .None
+        let b = hotfoot.app.App.new(work)
+        b.refresh()
+        assert b.wants(.Protected) is .None
+        b.now += 90_000
+        assert b.wants(.Protected) is .Run { .. }
+        let _ = b.finished(.Protected, true, "some-fix\nmain\nlow\n", "")
+        let .Some(s) = b.repo.stack else { assert false; return }
+        assert s.open() == ["mid", "top"] && s.on == "low"
+
+        let c = hotfoot.app.App.new(work)
+        c.refresh()
+        assert stack(c) == "mid top"
+        let _ = git(work, ["config", "--add", "hotfoot.base", "mid"])
+        c.refresh()
+        assert stack(c) == "" && c.repo.over.len() == 0
+        let _ = git(work, ["switch", "--quiet", "top"])
+        c.refresh()
+        assert stack(c) == ""
+    }
+}
+
+test "a base is no layer either when gh stack lists it as one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        std.sys.write_text("$work/.git/gh-stack", "{\"schemaVersion\":1,\"stacks\":[{\"trunk\":{\"branch\":\"main\"},\"branches\":[{\"branch\":\"low\"},{\"branch\":\"mid\"},{\"branch\":\"top\"}]}]}")?
+        let _ = git(work, ["config", "--add", "hotfoot.base", "low"])
+        a.refresh()
+        let .Some(s) = a.repo.stack else { assert false; return }
+        assert s.open() == ["mid", "top"] && s.on == "low" && !s.known
+        press(mut a, "spy")?
+        assert !a.failed && git("${t.path()}/remote", ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]) == "main\nmid\ntop"
+    }
+}
+
+test "GitHub is asked again a day later, also in the same session and when every layer was protected" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = a.finished(.Protected, true, "some-fix\nlow\nmid\ntop\n", "")
+        assert stack(a) == "" && a.wants(.Protected) is .None
+        a.now += 90_000
+        assert a.wants(.Protected) is .Run { .. }
+        let b = hotfoot.app.App.new("${t.path()}/work")
+        b.refresh()
+        b.now += 90_000
+        assert b.wants(.Protected) is .Run { .. }
+        let _ = b.finished(.Protected, true, "some-fix\n", "")
+        assert stack(b) == "low mid top"
+    }
+}
+
+test "a question to GitHub that fails is not asked again, and changes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = a.finished(.Protected, false, "", "gh: not logged in")
+        assert a.wants(.Protected) is .None && stack(a) == "low mid top" && a.message == ""
+        assert !(std.sys.Fs.exists("${t.path()}/work/.git/hotfoot-protected")?)
+    }
+}
+
+test "s n makes the next branch at the top, and s o wants everything pushed first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        press(mut a, "so")?
+        assert a.failed && a.message == "low isn't pushed as it is here: press s, then p"
+        press(mut a, "sn--bad\n")?
+        assert a.failed
+        press(mut a, "snnext\n")?
+        assert a.repo.branch == "next" && git(work, ["rev-parse", "next"]) == git(work, ["rev-parse", "top"])
+        assert git(work, ["for-each-ref", "--format=%(upstream)", "refs/heads/next"]) == ""
+    }
+}
+
+test "a reflog gives the commits a branch was at, without the one it was made from" {
+    let a = "a".repeat(40)
+    let b = "b".repeat(40)
+    let c = "c".repeat(40)
+    let none = "0".repeat(40)
+    let (born, grown) = hotfoot.lineage.remembered("$none $a T <t@t.dev> 100 +0000\tbranch: Created from x\n$a $b T <t@t.dev> 200 +0000\tcommit: y\n")
+    assert born == 100 && grown.contains(b) && !grown.contains(a)
+    let (_, rewritten) = hotfoot.lineage.remembered("$none $a T <t@t.dev> 100 +0000\tbranch: Created from x\n$a $b T <t@t.dev> 200 +0000\tcommit (amend): y\n$b $c T <t@t.dev> 300 +0000\tcommit: z\n")
+    assert rewritten.contains(a) && rewritten.contains(b) && rewritten.contains(c)
+}

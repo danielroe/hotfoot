@@ -1,4 +1,5 @@
-/// Stacks of branches as `gh stack` keeps them, in a JSON file in git's common directory.
+/// Stacks of branches. Git has what is on top of what, and `gh stack` keeps those that it has sent to
+/// GitHub in a JSON file in git's common directory.
 namespace hotfoot.stack
 
 const SCHEMA: u64 = 1
@@ -13,6 +14,8 @@ pub struct PullRequest {
 pub struct Branch {
     pub branch: str
     @std.Json(rename: "pullRequest") pub pull_request: Option<PullRequest>
+    /// The last commit of the branch below when `gh stack` last looked.
+    pub base: str = ""
     /// The branch below has commits that this one lacks.
     pub stale: bool = false
 }
@@ -22,6 +25,10 @@ pub struct Stack {
     pub trunk: Branch
     /// From the bottom, next to the trunk, to the top.
     pub branches: Vec<Branch> = []
+    /// `gh stack` has all of them.
+    pub known: bool = false
+    /// What the lowest one is on, as git names it.
+    pub on: str = ""
 }
 
 @derive(std.Json)
@@ -32,11 +39,32 @@ priv struct Catalog {
 
 pub fn Branch.merged(b: Branch) -> bool { b.pull_request is .Some(p) && p.merged }
 
-/// The stack that holds `branch`, or `None`. A newer file format reads as no stack.
+/// The stacks in the file of `gh stack`. A newer format reads as none.
+pub fn all(catalog: str) -> Vec<Stack> {
+    let c = try { std.json.decode<Catalog>(catalog)? } catch { std.json.Bad { .. } => return [] }
+    if c.schema != SCHEMA { [] } else { c.stacks.clone() }
+}
+
+/// `stacks` without the branches that stacks are based on, by their names or as one of `bases`. What is on one of those is a stack
+/// of its own, which `gh stack` doesn't have like that.
+pub fn without(stacks: Vec<Stack>, bases: Vec<str>) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    for s in stacks {
+        let part = Stack { trunk: s.trunk.clone(), known: true }
+        for b in s.branches {
+            if !hotfoot.lineage.lasting(b.branch) && !bases.contains(b.branch) { part.branches.push(b.clone()); continue }
+            part.known = false
+            if part.branches.len() > 0 { out.push(part) }
+            part = Stack { trunk: Branch { branch: b.branch.clone(), pull_request: .None } }
+        }
+        if part.branches.len() > 0 { out.push(part) }
+    }
+    out
+}
+
+/// The stack that holds `branch`, or `None`.
 pub fn find(catalog: str, branch: str) -> Option<Stack> {
-    let c = try { std.json.decode<Catalog>(catalog)? } catch { std.json.Bad { .. } => return .None }
-    if c.schema != SCHEMA { return .None }
-    for s in c.stacks {
+    for s in all(catalog) {
         for b in s.branches { if b.branch == branch { return .Some(s.clone()) } }
     }
     .None
@@ -50,6 +78,19 @@ pub fn Stack.below(s: Stack, i: u64) -> str {
         if !s.branches[k].merged() { return s.branches[k].branch.clone() }
     }
     s.trunk.branch.clone()
+}
+
+/// What branch `i` goes on, as git names it.
+pub fn Stack.goes_on(s: Stack, i: u64) -> str {
+    let below = s.below(i)
+    if below == s.trunk.branch { s.on.clone() } else { below }
+}
+
+/// The branches that are still to be merged, from the bottom.
+pub fn Stack.open(s: Stack) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in s.branches { if !b.merged() { out.push(b.branch.clone()) } }
+    out
 }
 
 pub fn Stack.index_of(s: Stack, branch: str) -> Option<u64> {

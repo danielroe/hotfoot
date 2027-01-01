@@ -11,7 +11,7 @@ const ESCAPE: u32 = 27
 pub enum Pane { Changes, Diff }
 
 @derive(Copy, Eq, Show)
-pub enum Entry { File(u64), Dir(u64), Stashes, Stash(u64), Commit(u64), Branch(u64), Pull }
+pub enum Entry { File(u64), Dir(u64), Stashes, Stash(u64), Commit(u64), Aboves, Above(u64), Branch(u64), Pull }
 
 /// A row of the Changes pane.
 pub enum Line { Blank, Heading(str), Item(u64), Incoming(u64), Ghost(u64) }
@@ -46,7 +46,7 @@ pub enum Mode {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Task { Commit, Amend, Sign, Fetch, Pull, Rebase, Push, PickOnto, WhoAmI, Fork, Stack, Split, Uncommit, Transfer, Checkout, Browse, Verify, PullRequest, PullList, StackView, Merging, Merge, Show, Past, Popup, Title, Rex, MergeTree, Poll, Stash, CheckLog, Belong }
+pub enum Task { Commit, Amend, Sign, Fetch, Pull, Rebase, Push, PickOnto, WhoAmI, Fork, Stack, Split, Uncommit, Transfer, Checkout, Browse, Verify, PullRequest, PullList, StackView, Merging, Merge, Show, Past, Popup, Title, Rex, MergeTree, Poll, Stash, CheckLog, Belong, Restack, Protected }
 
 /// What the caller has to do after a key.
 pub enum Effect {
@@ -109,6 +109,8 @@ pub struct App {
     pub flat: bool = false
     /// The stashes are listed, and not only counted.
     pub stashes_open: bool = false
+    /// The commits above this branch are counted, and not listed.
+    pub above_folded: bool = false
     pub nests: Vec<Nest> = []
     pub motion: Motion = Motion {}
     /// How many commits to read, and the newest commit when more were asked for.
@@ -178,9 +180,17 @@ pub struct App {
     /// When a page for a new pull request was opened.
     pub opened_at: u64 = 0
     pub asked_stack: str = ""
+    /// GitHub was asked which branches it protects.
+    pub asked_protected: bool = false
     /// What to run after the current task, and what to say at the end.
     pub queue: Vec<Step> = []
     pub done: str = ""
+    /// The step that restacks the branches above, while an action that needs it is under way.
+    pub restack: Option<Step> = .None
+    /// How the branches were on each other before that action.
+    pub links: Vec<hotfoot.lineage.Link> = []
+    /// The last task before that step.
+    pub main_task: Task = .Rebase
     pub capturing: str = ""
     /// Where the branches were before the current action.
     pub before: Option<Before> = .None
@@ -253,6 +263,8 @@ pub fn Task.name(t: Task) -> str {
         .Stash => "stash",
         .CheckLog => "check log",
         .Belong => "search for where the lines belong",
+        .Restack => "restack",
+        .Protected => "question to GitHub",
     }
 }
 
@@ -286,6 +298,8 @@ priv fn identity(a: App, e: Entry) -> str {
         .Stashes => "stashes",
         .Stash(i) => "stash:${a.repo.stashes[i].ref_name}",
         .Commit(i) => a.repo.commits[i].hash.clone(),
+        .Aboves => "above",
+        .Above(i) => a.repo.above[i].hash.clone(),
         .Branch(i) => "branch:${a.stack_branch(i)}",
         .Pull => "pull",
     }
@@ -307,7 +321,7 @@ pub fn App.refresh(mut a: App) needs { std.sys.Process, std.sys.Fs, std.sys.Cloc
     }
     if a.pull_request is .Some(_) && repo.branch != a.asked_pull {
         a.pull_request = .None
-        repo = hotfoot.repo.load(a.cwd, hotfoot.repo.Hint { depth: a.depth }) ?? repo
+        repo = hotfoot.repo.load(a.cwd, hotfoot.repo.Hint { depth: a.depth, family: repo.family.clone() }) ?? repo
     }
     a.found = true
     let before = std.mem.replace(mut a.repo, repo)
@@ -411,7 +425,7 @@ pub fn App.arrange(mut a: App) {
     if a.mode is .Carry { hash, slot } {
         listed = a.arrange_carried(hash, slot)
         while u < a.repo.under.len() && a.repo.under[u].at < listed { u += 1 }
-    }
+    } else { a.arrange_above() }
     let pushed: Option<u64> = a.upstream_at()
     for i in listed..a.repo.commits.len() {
         let on_branch = a.repo.commits[i].ahead
@@ -430,8 +444,8 @@ pub fn App.arrange(mut a: App) {
             if a.lines.len() > 0 { a.lines.push(.Blank) }
             // This branch needs a name only beside the branches under it.
             if far.len() > 0 { a.lines.push(.Heading(std.text.join(far, ", "))) }
-            else if !on_branch { a.lines.push(.Heading(if a.repo.base.len() > 0 { a.repo.base.clone() } else { "Commits" })) }
-            else if a.repo.under.len() > 0 { a.lines.push(.Heading("On this branch")) }
+            else if !on_branch { a.lines.push(.Heading(if a.repo.floor.len() > 0 { a.repo.floor.clone() } else { "Commits" })) }
+            else if a.repo.under.len() > 0 || a.height() > 0 { a.lines.push(.Heading("On this branch")) }
         } else if far.len() > 0 {
             a.lines.push(.Blank)
             a.lines.push(.Heading(std.text.join(far, ", ")))
@@ -461,7 +475,7 @@ priv fn read_diff(a: App, e: Entry) -> str needs { std.sys.Process } {
 /// What to ask git for to show `e`, or nothing.
 priv fn show_args(a: App, e: Entry) -> Vec<str> {
     match e {
-        .Pull | .Stashes => [],
+        .Pull | .Stashes | .Aboves => [],
         .File(i) => {
             let path = a.repo.files[i].path.clone()
             match a.repo.files[i].area {
@@ -491,10 +505,10 @@ priv fn show_args(a: App, e: Entry) -> Vec<str> {
             "--no-optional-locks", "stash", "show", "-p", "--include-untracked", "--no-color", "--no-ext-diff", a.repo.stashes[i].ref_name.clone(),
         ],
         // Who wrote it and why, a zero byte, and the diff.
-        .Commit(i) => [
+        .Commit(_) | .Above(_) => [
             "-c", "core.quotePath=false", "show", "--no-color", "--no-ext-diff", "--first-parent", "--no-show-signature",
             "--format=%an%n%ae%n%ad%n%B%x00", "--date=format:%e %b %Y %H:%M",
-            "--src-prefix=a/", "--dst-prefix=b/", a.repo.commits[i].hash.clone(),
+            "--src-prefix=a/", "--dst-prefix=b/", identity(a, e),
         ],
         .Branch(i) => {
             let .Some(s) = a.repo.stack else { return [] }
@@ -521,7 +535,7 @@ priv fn App.load_pictures(mut a: App, e: Entry) needs { std.sys.Process, std.sys
                 .Staged => ("HEAD:$from", ":$path"),
                 _ => (":$from", ""),
             },
-            .Commit(i) => ("${a.repo.commits[i].hash}^:$from", "${a.repo.commits[i].hash}:$path"),
+            .Commit(_) | .Above(_) => ("${identity(a, e)}^:$from", "${identity(a, e)}:$path"),
             _ => continue,
         }
         let after: Vec<u8> = if new.len() > 0 { hotfoot.repo.file_at(root, new) } else { std.sys.Fs.read("$root/$path") ?? [] }
@@ -584,7 +598,7 @@ priv fn App.show_text(mut a: App, e: Entry, said: str) needs { std.sys.Process, 
     a.visit()
     let text = said.clone()
     let about = ""
-    if e is .Commit(_) {
+    if e is .Commit(_) | .Above(_) {
         a.keep_seen(id, said)
         let end = said.find("\0") ?? said.len()
         about = said[0..end].clone()
@@ -615,9 +629,10 @@ priv fn App.show_text(mut a: App, e: Entry, said: str) needs { std.sys.Process, 
     } else if e is .File(_) {
         a.diff_cursor = a.diff.near(0)
     }
+    if e is .Aboves { a.diff.rows = hotfoot.diff.note(a.above_list()) }
     if e is .Stashes { a.diff.rows = hotfoot.diff.note(a.stash_list()) }
     if e is .Dir(_) && text.len() == 0 { a.diff.rows = hotfoot.diff.note("Every file in this folder is new") }
-    if e is .Commit(_) {
+    if e is .Commit(_) | .Above(_) {
         // The second row is drawn from what is known by then.
         let rows: Vec<hotfoot.diff.Row> = []
         if a.title_rows == 2 { rows.push(hotfoot.diff.Row { kind: .Note, text: message[0..end].clone() }) }
@@ -640,9 +655,10 @@ pub fn App.about_commit(a: App) -> str {
     let said = a.about.splitn("\n", 4)
     if said.len() < 3 { return "" }
     let out: Vec<str> = [a.shown[0..std.num.min<u64>(7, a.shown.len())].clone()]
-    if a.repo.commits.find_index({ c => c.hash == a.shown }) is .Some(i) {
-        out.push(match a.repo.commits[i].signature { .Good => "verified", .Signed => "signed", .Unsigned => "not signed", .Bad => "bad signature" })
-        if a.repo.commits[i].kept { out.push("pushed under another hash") } else if a.repo.commits[i].ahead && !a.repo.commits[i].pushed() { out.push("not pushed") }
+    if a.chain_at(a.shown) is .Some(i) {
+        let c = a.chain(i)
+        out.push(match c.signature { .Good => "verified", .Signed => "signed", .Unsigned => "not signed", .Bad => "bad signature" })
+        if c.kept { out.push("pushed under another hash") } else if c.ahead && !c.pushed() { out.push("not pushed") }
     }
     out.push(said[2].trim().clone())
     if said[1] != a.repo.me { out.push("${said[0]} <${said[1]}>") }
@@ -802,9 +818,10 @@ pub fn App.wants(mut a: App, task: Task) -> Effect needs { std.sys.Process, std.
         .MergeTree => a.wants_merge_tree(),
         .PullRequest => { a.look_for_new(); a.wants_pull() }
         .Merging => a.wants_merging(),
+        .Protected => a.wants_protected(),
         // A popup can't be added to once it is open, so the list has to be there before.
         .PullList => if a.popups && !a.asked_pulls && a.repo.trunk.len() > 0 { App.wants_list() } else { .None },
-        .StackView => if a.repo.stack is .Some(_) && a.asked_stack != a.repo.branch {
+        .StackView => if a.repo.stack is .Some(s) && s.known && a.asked_stack != a.repo.branch {
             .Run { task, argv: ["gh", "stack", "view", "--json"] }
         } else { .None },
         _ => .None,
@@ -867,6 +884,7 @@ pub fn App.finished(mut a: App, task: Task, ok: bool, stdout: str, stderr: str) 
         return .None
     }
     if task == .Merging { a.heard_merging(stdout); return .None }
+    if task == .Protected { a.heard_protected(ok, stdout); return .None }
     if task == .WhoAmI { a.heard_login(ok, stdout, stderr); return .None }
     if task == .StackView {
         a.asked_stack = a.repo.branch.clone()
@@ -927,22 +945,24 @@ pub fn App.finished(mut a: App, task: Task, ok: bool, stdout: str, stderr: str) 
         return a.launch(next)
     }
     a.queue.clear()
+    let restacking = task == .Restack
     let rebasing = (std.sys.Fs.exists("${a.repo.git_dir}/rebase-merge") ?? true) || (std.sys.Fs.exists("${a.repo.git_dir}/rebase-apply") ?? true)
     if !rebasing { a.clean_temps() }
     if ok {
+        let ended = if restacking { a.restacked(stdout) } else { task }
         if task == .Push { a.note_push(a.running.clone()) }
         if task == .Merge { a.forget_merging() }
         if task is .Push | .Stack | .Fork | .Checkout | .Fetch | .Merge {
             if task == .Checkout { a.forget_pull() } else { a.recheck_pull() }
             a.asked_stack = ""
         }
-        let signed = if task == .Sign { (oldest_unsigned(a.repo.commits) ?? 0) + 1 } else { 0 }
+        let signed = if ended == .Sign { (oldest_unsigned(a.repo.commits) ?? 0) + 1 } else { 0 }
         a.refresh()
         a.vouch(signed)
         a.conclude()
         let sent = std.mem.replace(mut a.sent, "")
         a.drop_draft(sent)
-        a.say_done(task)
+        a.say_done(ended)
         return .None
     }
     a.sent = ""
@@ -951,6 +971,13 @@ pub fn App.finished(mut a: App, task: Task, ok: bool, stdout: str, stderr: str) 
     a.conclude()
     let clashes: u64 = 0
     for f in a.repo.files { if f.area == .Conflicted { clashes += 1 } }
+    if restacking {
+        a.restack = .None
+        if a.done == "Restacked" && stdout.trim().len() > 0 { a.done = "Restacked ${stdout.trim()}" }
+        if a.done == "Restacked" && a.main_task != .Rebase { a.done = "Nothing was restacked" }
+        if !a.offer_resolve(stderr.trim()) { a.complain("${a.done}, but ${stderr.trim()}") }
+        return .None
+    }
     if task != .Sign && a.repo.operation != .None && clashes > 0 {
         a.select(a.entries.find_index({ e => e is .File(i) && a.repo.files[i].area == .Conflicted }) ?? 0)
         a.complain("Stopped on conflicts in ${if clashes == 1 { "1 file" } else { "$clashes files" }}: choose sides in the diff, stage, then press m")
@@ -1126,7 +1153,7 @@ pub fn App.key(mut a: App, pane: Pane, code: u32, mods: u8) -> Effect
         'q' => return .Quit,
         '?' => { a.help_top = 0; a.mode = .Help }
         'R' => return a.read_all(),
-        'r' => if a.selected() is .Some(.Commit(_)) { a.ask_reword() } else { a.say("r rewords the selected commit, and R fetches") },
+        'r' => if a.selected() is .Some(.Commit(_)) { a.ask_reword() } else if a.selected() is .Some(.Above(_)) { a.ask_for_commit() } else { a.say("r rewords the selected commit, and R fetches") },
         // A commit of main can't be folded, and that is where one looks for new ones.
         'f' => if a.own_commit() is .Some(i) { return a.fold_commit(i) } else { return a.read_all() },
         '/' => a.ask_search(pane),
@@ -1169,6 +1196,7 @@ priv fn App.changes_key(mut a: App, code: u32) -> Effect needs { std.sys.Process
             .Some(.Branch(i)) => return a.switch_to(a.stack_branch(i), false),
             .Some(.Dir(i)) => a.fold(i),
             .Some(.Stashes) => a.fold_stashes(),
+            .Some(.Aboves) => a.fold_above(),
             _ => return .Focus(.Diff),
         },
         '`' => a.flatten(),
@@ -1176,12 +1204,14 @@ priv fn App.changes_key(mut a: App, code: u32) -> Effect needs { std.sys.Process
         ' ' => match a.selected() {
             .Some(.Dir(i)) => a.toggle_dir(i),
             .Some(.Stashes) => a.fold_stashes(),
+            .Some(.Aboves) => a.fold_above(),
             .Some(.Stash(i)) => a.ask_stash_menu(i),
-            .Some(.Commit(_)) => a.carry(0),
+            .Some(.Commit(_)) | .Some(.Above(_)) => a.carry(0),
             _ => a.toggle_file(),
         },
         'd' => match a.selected() {
             .Some(.Commit(_)) => a.ask_drop(),
+            .Some(.Above(_)) => a.ask_for_commit(),
             .Some(.Stash(i)) => a.ask_drop_stash(i),
             _ => a.ask_discard(),
         },
@@ -1215,7 +1245,7 @@ priv fn App.diff_key(mut a: App, code: u32) -> Effect needs { std.sys.Process, s
             else { return .Focus(.Changes) },
         'h' => return .Focus(.Changes),
         'l' => if a.selected() is .Some(.Pull) { return a.open_check_log() },
-        ' ' => if a.selected() is .Some(.Commit(_)) { a.ask_split() } else { a.toggle_lines() },
+        ' ' => if a.selected() is .Some(.Commit(_)) { a.ask_split() } else if a.selected() is .Some(.Above(_)) { a.ask_for_commit() } else { a.toggle_lines() },
         'i' => a.edit_line(false),
         ENTER => if a.selected() is .Some(.Pull) { return a.open_check_log() } else { a.edit_line(false) },
         'o' => if a.selected() is .Some(.Pull) { return a.browse_check_or_pull() } else { a.edit_line(true) },
@@ -1349,12 +1379,15 @@ pub fn App.begin(mut a: App, steps: Vec<Step>, done: str) -> Effect needs { std.
     if a.busy is .Some(t) { a.complain("Wait for the ${t.name()} to finish"); return .None }
     if steps.len() == 0 { return .None }
     a.remember(steps, done)
-    a.queue = steps[1..].to_vec()
+    let all = a.with_restack(steps)
+    a.main_task = all[0].task
+    a.queue = all[1..].to_vec()
     a.done = done.clone()
     a.launch(steps[0].clone())
 }
 
 priv fn App.launch(mut a: App, step: Step) -> Effect {
+    if step.task != .Restack { a.main_task = step.task }
     a.busy = .Some(step.task)
     a.acted = false
     a.capturing = step.capture.clone()
@@ -1408,7 +1441,7 @@ pub fn App.ask_key(mut a: App, code: u32, mods: u8) -> Effect needs { std.sys.Pr
 pub fn oldest_unsigned(commits: Vec<hotfoot.repo.Commit>) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0..commits.len() {
-        if commits[i].ahead && commits[i].signature == .Unsigned { found = .Some(i) }
+        if commits[i].ahead && !commits[i].beneath && commits[i].signature == .Unsigned { found = .Some(i) }
     }
     found
 }

@@ -1,0 +1,346 @@
+/// Which local branch is on top of which, from their commits. A branch whose lower one has been
+/// rewritten is found by the lower one's reflog, which still has the commit it was on.
+namespace hotfoot.lineage
+
+/// A branch this far from main isn't a layer of a stack.
+const LONGEST: u64 = 100
+const REMEMBERED: u64 = 50
+const UNKNOWN: u64 = 0xffff_ffff_ffff_ffff
+const LASTING: [str; 12] = ["develop", "dev", "next", "minor", "release", "canary", "alpha", "beta", "stable", "staging", "production", "master"]
+
+pub struct Link {
+    pub branch: str
+    pub tip: str
+    /// The branch that it is on, or empty for main.
+    pub below: str = ""
+    /// The commit that its own ones begin after, or empty when that is out of reach.
+    pub fork: str = ""
+    /// It is on an older version of the branch below.
+    pub stale: bool = false
+    /// Its own commits, oldest first.
+    pub commits: Vec<str> = []
+    /// `gh stack` has it.
+    pub known: bool = false
+    /// It is a copy of another branch, as that is or as it was before, and so not a layer.
+    pub twin: bool = false
+}
+
+pub struct Family {
+    /// What the rest was made from.
+    pub key: str = ""
+    pub links: Vec<Link> = []
+    /// How many local branches there are besides main, layers or not.
+    pub size: u64 = 0
+    /// The branches that others are made for, besides main, as refs.
+    pub bases: Vec<str> = []
+    /// Which of those, or main, has a commit.
+    pub homes: Vec<(str, str)> = []
+}
+
+priv struct Head {
+    name: str
+    tip: str
+    born: u64
+    former: Set<str>
+    /// It follows a remote branch of its own name.
+    pushed: bool = false
+    /// Its place in a stack of `gh stack`, and the branch and commit that it is on there.
+    place: u64 = UNKNOWN
+    below: str = ""
+    base: str = ""
+    line: Vec<str> = []
+    /// Whether `line` goes all the way to main.
+    whole: bool = false
+    far: bool = false
+}
+
+/// Whether others are made for this branch, as for `4.x` or `develop`, so that it is never a layer.
+pub fn lasting(name: str) -> bool {
+    for n in LASTING { if name == n { return true } }
+    if name.starts_with("release/") || name.starts_with("releases/") { return true }
+    let version = name.strip_prefix("v") ?? name.clone()
+    if version.len() == 0 || !(version.byte(0) >= '0' && version.byte(0) <= '9') { return false }
+    for i in 0..version.len() {
+        let c = version.byte(i)
+        if !((c >= '0' && c <= '9') || c == '.' || c == 'x') { return false }
+    }
+    true
+}
+
+/// When a branch was made, and the commits that were its last one before. What it was made at is
+/// left out unless it was rewritten from there, as that commit is of the branch it was made from.
+pub fn remembered(log: str) -> (u64, Set<str>) {
+    let out: Set<str> = Set.new()
+    let lines = log.trim_end().split("\n")
+    let born = UNKNOWN
+    let made = ""
+    for i in 0..lines.len() {
+        let parts = lines[i].splitn("\t", 2)
+        let f = parts[0].split(" ")
+        if f.len() < 5 || f[0].len() < 40 { continue }
+        let first = f[0].starts_with("0000000000")
+        if i == 0 {
+            born = std.num.parse_u64(f[f.len() - 2]) ?? UNKNOWN
+            if first { made = f[1].clone() }
+        }
+        if i == 1 && made.len() > 0 {
+            let why = if parts.len() == 2 { parts[1].clone() } else { "" }
+            let grew = why.starts_with("commit:") || why.starts_with("merge ") || why.starts_with("pull") || why.starts_with("cherry-pick")
+            if !grew { made = "" }
+        }
+        if i + REMEMBERED < lines.len() { continue }
+        if !first { let _ = out.insert(f[0].clone()) }
+        let _ = out.insert(f[1].clone())
+    }
+    if made.len() > 0 { let _ = out.remove(made) }
+    (born, out)
+}
+
+/// The best name among branches at one commit: first by `gh stack`, then one that is pushed, then
+/// the oldest.
+priv fn best(heads: Vec<Head>, at: Vec<u64>) -> u64 {
+    let k = at[0]
+    for i in at {
+        let better = if heads[i].place != heads[k].place { heads[i].place < heads[k].place } else if heads[i].pushed != heads[k].pushed { heads[i].pushed } else { heads[i].born < heads[k].born }
+        if better { k = i }
+    }
+    k
+}
+
+pub struct Source {
+    pub root: str
+    pub common_dir: str
+    pub trunk: str
+    /// A hash and a ref on each line.
+    pub refs: str
+    /// The file of `gh stack`.
+    pub catalog: str
+    /// Branches that are never a layer, besides those whose names say so.
+    pub lasting: Vec<str>
+}
+
+/// Finds how the local branches are on each other. `before` is the last answer, which still holds if
+/// no branch has moved.
+pub fn read(from: Source, move before: Family) -> Family needs { std.sys.Process, std.sys.Fs } {
+    let (root, common_dir, trunk, catalog) = (from.root.clone(), from.common_dir.clone(), from.trunk.clone(), from.catalog.clone())
+    let main = hotfoot.repo.local_name(trunk)
+    let heads: Vec<Head> = []
+    let family = Family { key: "$trunk\0$catalog\0${std.text.join(from.lasting, "\n")}\0" }
+    for line in from.refs.split("\n") {
+        let f = line.splitn(" ", 2)
+        if f.len() != 2 { continue }
+        if f[1].starts_with("refs/heads/") {
+            let name = f[1][11..].clone()
+            if name == main { continue }
+            family.size += 1
+            if lasting(name) || from.lasting.contains(name) { family.bases.push(f[1].clone()) } else { heads.push(Head { name, tip: f[0].clone(), born: UNKNOWN, former: Set.new() }) }
+        } else if f[1].starts_with("refs/remotes/") {
+            let name = hotfoot.repo.local_name(f[1][13..].clone())
+            if f[1][13..] != trunk && ((!lasting(name) && !from.lasting.contains(name)) || name == main) { continue }
+            if f[1][13..] != trunk { family.bases.push(f[1].clone()) }
+        } else { continue }
+        family.key.push(line)
+        family.key.push("\n")
+    }
+    if family.key == before.key { return before }
+    if heads.len() < 2 { return family }
+
+    let all: Vec<str> = ["rev-list", "--parents", "--branches", "--not", "refs/remotes/$trunk"]
+    for b in family.bases { all.push(b.clone()) }
+    let up: Map<str, str> = Map.new()
+    for line in hotfoot.repo.stdout_of(root, all).split("\n") {
+        let f = line.split(" ")
+        if f[0].len() >= 40 { up.insert(f[0].clone(), if f.len() == 2 { f[1].clone() } else { "" }) }
+    }
+    let follows: Set<str> = Set.new()
+    for line in hotfoot.repo.stdout_of(root, ["for-each-ref", "--format=%(refname:lstrip=2) %(upstream:lstrip=3)", "refs/heads"]).split("\n") {
+        let f = line.split(" ")
+        if f.len() == 2 && f[0] == f[1] { let _ = follows.insert(f[0].clone()) }
+    }
+    for s in hotfoot.stack.all(catalog) {
+        for i in 0..s.branches.len() {
+            let .Some(k) = heads.find_index({ h => h.name == s.branches[i].branch }) else { continue }
+            heads[k].place = i
+            heads[k].below = if s.below(i) == s.trunk.branch { "" } else { s.below(i) }
+            heads[k].base = s.branches[i].base.clone()
+        }
+    }
+
+    let tips: Map<str, Vec<u64>> = Map.new()
+    let formers: Map<str, Vec<u64>> = Map.new()
+    for i in 0..heads.len() {
+        let (born, former) = remembered(std.sys.Fs.read_text("$common_dir/logs/refs/heads/${heads[i].name}") ?? "")
+        heads[i].born = born
+        heads[i].pushed = follows.contains(heads[i].name)
+        note(mut tips, heads[i].tip, i)
+        for h in former.items_view() { if up.contains(h) { note(mut formers, h, i) } }
+        heads[i].former = former
+        let at = heads[i].tip.clone()
+        loop {
+            let .Some(next) = up.lookup(at) else { heads[i].whole = true; break }
+            if heads[i].line.len() == LONGEST { heads[i].far = true; break }
+            heads[i].line.push(at)
+            if next.len() == 0 { break }
+            at = next.clone()
+        }
+    }
+
+    for x in 0..heads.len() {
+        if heads[x].line.len() == 0 { continue }
+        let link = Link { branch: heads[x].name.clone(), tip: heads[x].tip.clone(), known: heads[x].place != UNKNOWN }
+        let level = tips.lookup(heads[x].tip) ?? []
+        link.twin = !link.known && ((level.len() > 1 && best(heads, level) != x) || left_by_another(heads, x, formers.lookup(heads[x].tip) ?? []))
+        let end = heads[x].line.len()
+        let found: Option<u64> = .None
+        // A branch without commits of its own is on an older one at the same commit.
+        let same: Vec<u64> = []
+        for p in tips.lookup(heads[x].tip) ?? [] {
+            if p == x { continue }
+            let older = if heads[p].place != heads[x].place { heads[p].place < heads[x].place } else { heads[p].born < heads[x].born }
+            if older && !(heads[x].pushed && heads[x].place == UNKNOWN) { same.push(p) }
+        }
+        if same.len() > 0 { found = .Some(best(heads, same)); end = 0 }
+        if found is .None {
+            for d in 1..heads[x].line.len() {
+                let .Some(there) = tips.lookup(heads[x].line[d]) else { continue }
+                found = .Some(best(heads, there))
+                end = d
+                break
+            }
+            for d in 1..std.num.min<u64>(end, heads[x].line.len()) {
+                let .Some(there) = formers.lookup(heads[x].line[d]) else { continue }
+                let .Some(k) = there.find_index({ p => left_behind(heads, x, p) }) else { continue }
+                found = .Some(there[k])
+                end = d
+                link.stale = true
+                break
+            }
+            if found is .None && heads[x].below.len() > 0 {
+                found = heads.find_index({ h => h.name == heads[x].below })
+                link.stale = found is .Some(_)
+                if heads[x].line.find_index({ h => h == heads[x].base }) is .Some(d) && d > 0 { end = d }
+            }
+        }
+        if found is .Some(p) && !heads[p].far { link.below = heads[p].name.clone() }
+        else if heads[x].far || found is .Some(_) { continue }
+        link.fork = if end < heads[x].line.len() { heads[x].line[end].clone() } else if heads[x].whole && end > 0 { (up.lookup(heads[x].line[end - 1]) ?? "").clone() } else { "" }
+        let k = end
+        while k > 0 { k -= 1; link.commits.push(heads[x].line[k].clone()) }
+        family.links.push(link)
+    }
+    family
+}
+
+priv fn note(mut map: Map<str, Vec<u64>>, hash: str, i: u64) {
+    let there = map.lookup(hash) ?? []
+    let more = there.clone()
+    more.push(i)
+    map.insert(hash.clone(), more)
+}
+
+/// Whether one of the branches `were`, which were once where `x` is, has gone elsewhere since.
+priv fn left_by_another(heads: Vec<Head>, x: u64, were: Vec<u64>) -> bool {
+    were.find_index({ p => p != x && heads[p].line.find_index({ h => h == heads[x].tip }) is .None }) is .Some(_)
+}
+
+/// Whether `p`, which was once at a commit of `x`, has gone on without it. An older copy of `p`, as
+/// one that is kept for safety, and what `p` is itself on are something else.
+priv fn left_behind(heads: Vec<Head>, x: u64, p: u64) -> bool {
+    p != x && !heads[p].former.contains(heads[x].tip)
+        && heads[x].line.find_index({ h => h == heads[p].tip }) is .None
+        && heads[p].line.find_index({ h => h == heads[x].tip }) is .None
+}
+
+pub fn find(links: Vec<Link>, branch: str) -> Option<u64> { links.find_index { l => l.branch == branch } }
+
+/// The branches on top of `branch`. Those without commits only count when `gh stack` has them: they
+/// may as well be there to keep a place.
+pub fn on_top(links: Vec<Link>, branch: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..links.len() { if links[i].below == branch && branch.len() > 0 && !links[i].twin && (links[i].commits.len() > 0 || links[i].known) { out.push(i) } }
+    out
+}
+
+/// The branches from the bottom up to `branch`.
+pub fn down(links: Vec<Link>, branch: str) -> Vec<str> {
+    let out: Vec<str> = [branch.clone()]
+    while find(links, out[0]) is .Some(i) && links[i].below.len() > 0 && !out.contains(links[i].below) {
+        let below = links[i].below.clone()
+        if (try out.insert(0, below)) is .Err(_) { break }
+    }
+    out
+}
+
+/// The stack that `branch` is in, with what `gh stack` has in `listed`, and the branches that are on the same one where it stops being
+/// one line.
+pub fn stack_of(links: Vec<Link>, listed: Vec<hotfoot.stack.Stack>, branch: str, trunk: str) -> (Option<hotfoot.stack.Stack>, Vec<str>) {
+    let line = down(links, branch)
+    let forks: Vec<str> = []
+    let at = line[line.len() - 1].clone()
+    loop {
+        let next: Vec<u64> = []
+        for i in on_top(links, at) { if !line.contains(links[i].branch) && links[i].commits.len() > 0 { next.push(i) } }
+        if next.len() == 0 { break }
+        let pick: Option<u64> = if next.len() == 1 { .Some(0) } else { .None }
+        if pick is .None { pick = next.find_index({ i => links[i].known && listed.find_index({ s => s.index_of(at) is .Some(_) && s.index_of(links[i].branch) is .Some(_) }) is .Some(_) }) }
+        if pick is .None {
+            let level: u64 = 0
+            for k in 0..next.len() { if !links[next[k]].stale { level += 1; pick = .Some(k) } }
+            if level != 1 { pick = .None }
+        }
+        let .Some(k) = pick else { for i in next { forks.push(links[i].branch.clone()) }; break }
+        at = links[next[k]].branch.clone()
+        line.push(at.clone())
+    }
+
+    let of = listed.find_index({ s => s.index_of(branch) is .Some(_) })
+    if of is .None { of = listed.find_index({ s => line.find_index({ b => s.index_of(b) is .Some(_) }) is .Some(_) }) }
+    if of is .None && line.len() < 2 { return (.None, forks) }
+    let stack = if of is .Some(i) { listed[i].clone() } else { hotfoot.stack.Stack { trunk: hotfoot.stack.Branch { branch: trunk.clone(), pull_request: .None } } }
+    let after: u64 = 0
+    for b in line {
+        if stack.index_of(b) is .Some(i) { after = i + 1; continue }
+        stack.known = false
+        if (try stack.branches.insert(after, hotfoot.stack.Branch { branch: b.clone(), pull_request: .None })) is .Err(_) { break }
+        after += 1
+    }
+    (.Some(stack), forks)
+}
+
+/// What `hotfoot.replay` needs to put every branch on top of `names`, and those on top of them, back
+/// where they belong. Those that are behind already only come along with `all`.
+pub fn around(links: Vec<Link>, names: Vec<str>, all: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = names.clone()
+    let k: u64 = 0
+    while k < seen.len() {
+        let at = seen[k].clone()
+        k += 1
+        for i in on_top(links, at) {
+            if seen.contains(links[i].branch) || (links[i].stale && !all) { continue }
+            out.push(hotfoot.replay.on("refs/heads/$at"))
+            lay(mut out, links[i])
+            seen.push(links[i].branch.clone())
+        }
+    }
+    out
+}
+
+/// The same for the branches `names` themselves, from the bottom, on the commit `onto`.
+pub fn along(links: Vec<Link>, names: Vec<str>, onto: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = onto.clone()
+    for n in names {
+        let .Some(i) = find(links, n) else { continue }
+        out.push(hotfoot.replay.on(at))
+        lay(mut out, links[i])
+        at = "refs/heads/$n"
+    }
+    out.append_move(around(links, names, true))
+    out
+}
+
+priv fn lay(mut out: Vec<str>, l: Link) {
+    for c in l.commits { out.push(c.clone()) }
+    out.push(hotfoot.replay.target(l.branch, l.tip))
+}

@@ -1,0 +1,39 @@
+/// The branches that stacks are based on: those with a name like `4.x`, those in `hotfoot.base` in
+/// git's settings, and those that GitHub protects. The last are looked up once a day and kept in
+/// git's common directory.
+namespace hotfoot.app
+
+const DAY: u64 = 86_400
+
+priv fn kept_in(common_dir: str) -> str { "$common_dir/hotfoot-protected" }
+
+/// The protected branches as GitHub last had them, and when that was, in seconds.
+pub fn protected(common_dir: str) -> (u64, Vec<str>) needs { std.sys.Fs } {
+    let lines = (std.sys.Fs.read_text(kept_in(common_dir)) ?? "").split("\n")
+    let names: Vec<str> = []
+    for l in lines[1..] { if l.len() > 0 { names.push(l.clone()) } }
+    (std.num.parse_u64(lines[0]) ?? 0, names)
+}
+
+/// Asks for the protected branches when there are branches that could be a stack. The first line of
+/// the answer is a branch without protection, if there is any.
+pub fn App.wants_protected(a: App) -> Effect {
+    if a.asked_protected || a.off_github || a.repo.family.size < 2 || std.u64.saturating_sub(a.now, a.repo.protected_at) < DAY { return .None }
+    let of = "'repos/{owner}/{repo}/branches?per_page="
+    let script = "free=$$(gh api ${of}1&protected=false' --jq '.[].name') && all=$$(gh api --paginate ${of}100&protected=true' --jq '.[].name') && printf '%s\\n' \"$$free\" \"$$all\""
+    .Run { task: .Protected, argv: ["sh", "-c", script] }
+}
+
+pub fn App.heard_protected(mut a: App, ok: bool, stdout: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    a.asked_protected = true
+    if !ok { return }
+    let lines = stdout.trim_end().split("\n")
+    let names: Vec<str> = []
+    // Where every branch is protected, that says nothing about what they are for.
+    if lines[0].len() > 0 { for l in lines[1..] { if l.len() > 0 { names.push(l.clone()) } } }
+    let (_, before) = protected(a.repo.common_dir)
+    if (try std.sys.write_text(kept_in(a.repo.common_dir), "${a.now}\n${std.text.join(names, "\n")}\n")) is .Err(_) { return }
+    a.asked_protected = false
+    a.repo.protected_at = a.now
+    if names != before && a.mode is .Browse { a.refresh() }
+}

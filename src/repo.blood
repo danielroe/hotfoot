@@ -32,6 +32,8 @@ pub struct Commit {
     pub signature: Signature = .Unsigned
     /// On this branch and not on the base branch.
     pub ahead: bool = false
+    /// In a branch of the stack that this one builds on.
+    pub beneath: bool = false
     /// Not on the upstream branch.
     pub unpushed: bool = false
     /// On a remote branch other than the upstream.
@@ -52,6 +54,14 @@ pub struct Under {
     pub at: u64
     /// The oldest of the branches at that commit.
     pub first: bool
+}
+
+/// A branch of the stack that builds on this one, with every commit of the branch below it.
+pub struct Over {
+    pub branch: str
+    /// Its last commit as an index into `above`, or where that would be for a branch without commits.
+    pub at: u64
+    pub tip: str
 }
 
 /// A remote branch whose last commit is one of this branch's own.
@@ -93,8 +103,20 @@ pub struct Snapshot {
     /// What this branch starts from: the branch below it in a stack, or else the trunk.
     pub base: str = ""
     pub stack: Option<hotfoot.stack.Stack> = .None
+    /// How the local branches are on each other.
+    pub family: hotfoot.lineage.Family = hotfoot.lineage.Family {}
+    /// The branches that others are made for, by GitHub's protection and git's `hotfoot.base`.
+    pub lasting: Vec<str> = []
+    /// When GitHub was last asked about that, in seconds.
+    pub protected_at: u64 = 0
+    /// The branches that are on the same one, where the stack stops being one line.
+    pub forks: Vec<str> = []
     /// From the top, and the oldest first where several are at one commit.
     pub under: Vec<Under> = []
+    /// From the top of the stack, as far as each has all of the one below.
+    pub over: Vec<Over> = []
+    /// The commits of those branches, newest first.
+    pub above: Vec<Commit> = []
     /// From the top, in the order of their names where several are at one commit.
     pub on_remote: Vec<Afar> = []
     /// What a pull would bring, newest first, as far as it has been fetched.
@@ -113,6 +135,9 @@ pub struct Snapshot {
     pub icons: bool = true
     /// `hotfoot.theme` in git's settings (`dark`, `light`, or `ansi`).
     pub theme: str = ""
+    /// Where the commits marked `ahead` begin: main when this branch is in line with all of the
+    /// stack under it, and `base` otherwise.
+    pub floor: str = ""
     pub behind_base: u64 = 0
     /// The commit that `base` resolved to, when known without another git call.
     pub base_oid: str = ""
@@ -363,6 +388,8 @@ pub struct Hint {
     /// Cached `merge-tree` result for `(head, base_oid)` so refreshes that only touch files skip it.
     pub conflicts_key: str = ""
     pub conflicts: Vec<str> = []
+    /// What was found before, which still holds when no branch has moved.
+    pub family: hotfoot.lineage.Family = hotfoot.lineage.Family {}
     /// Whether `load` computes merge conflicts synchronously.
     pub check_conflicts: bool = true
 }
@@ -383,17 +410,57 @@ priv fn ref_oid(remotes: str, heads: str, name: str) -> str {
 }
 
 /// Finds the stack this branch is in and what the branch is based on. `hint` is the base of its
-/// pull request, for a branch that `gh stack` doesn't know.
-priv fn place(mut s: Snapshot, hint: str) needs { std.sys.Process, std.sys.Fs } {
+/// pull request, for a branch that is in line with what is under it. `refs` has a hash and a ref on
+/// each line.
+priv fn place(mut s: Snapshot, hint: str, refs: str, before: hotfoot.lineage.Family) needs { std.sys.Process, std.sys.Fs } {
     s.base = s.trunk.clone()
     let catalog = std.sys.Fs.read_text("${s.common_dir}/gh-stack") ?? ""
-    s.stack = hotfoot.stack.find(catalog, s.branch)
-    if s.stack is .Some(stack) {
-        let below = stack.below(stack.index_of(s.branch) ?? 0)
-        if s.trunk.len() == 0 || below != local_name(s.trunk) { s.base = below }
-    } else if hint.len() > 0 && stdout_of(s.root, ["rev-parse", "--verify", "--quiet", "$hint"]).len() > 0 {
+    if s.trunk.len() > 0 {
+        let (at, names) = hotfoot.app.protected(s.common_dir)
+        s.protected_at = at
+        for n in names { s.lasting.push(n.clone()) }
+        s.family = hotfoot.lineage.read(hotfoot.lineage.Source { root: s.root.clone(), common_dir: s.common_dir.clone(), trunk: s.trunk.clone(), refs: refs.clone(), catalog: catalog.clone(), lasting: s.lasting.clone() }, before.clone())
+        if s.branch != local_name(s.trunk) && !hotfoot.lineage.lasting(s.branch) && !s.lasting.contains(s.branch) {
+            let listed = hotfoot.stack.without(hotfoot.stack.all(catalog), s.lasting)
+            let (stack, forks) = hotfoot.lineage.stack_of(s.family.links, listed, s.branch, local_name(s.trunk))
+            s.stack = stack
+            s.forks = forks
+        }
+    } else { s.stack = hotfoot.stack.find(catalog, s.branch) }
+    if s.stack is .Some(found) {
+        let stack = found.clone()
+        let main = home(mut s, stack)
+        stack.on = main.clone()
+        if !stack.known { stack.trunk.branch = local_name(main.strip_prefix("refs/heads/") ?? main.clone()) }
+        s.stack = .Some(stack.clone())
+        let i = stack.index_of(s.branch) ?? 0
+        let behind = hotfoot.lineage.find(s.family.links, s.branch) is .Some(k) && s.family.links[k].stale
+        s.base = if stack.known || behind { stack.goes_on(i) } else { main }
+    }
+    if (s.stack is .None || (s.stack is .Some(stack) && s.base == stack.on)) && hint.len() > 0 && stdout_of(s.root, ["rev-parse", "--verify", "--quiet", "$hint"]).len() > 0 {
         s.base = hint.clone()
     }
+}
+
+/// What a stack is for: main, or one of the branches that others are made for, as git names it.
+priv fn home(mut s: Snapshot, stack: hotfoot.stack.Stack) -> str needs { std.sys.Process } {
+    if stack.known || s.family.bases.len() == 0 { return if s.trunk.len() == 0 || stack.trunk.branch != local_name(s.trunk) { stack.trunk.branch.clone() } else { s.trunk.clone() } }
+    let fork = ""
+    for b in stack.open() { if hotfoot.lineage.find(s.family.links, b) is .Some(k) { fork = s.family.links[k].fork.clone(); break } }
+    if fork.len() == 0 { return s.trunk.clone() }
+    for (commit, name) in s.family.homes { if commit == fork { return name.clone() } }
+    let found = s.trunk.clone()
+    if attempt(s.root, ["merge-base", "--is-ancestor", "$fork", "$found"]) is .Some(_) {
+        let ask: Vec<str> = ["for-each-ref", "--format=%(refname)", "--contains", "$fork"]
+        for b in s.family.bases { ask.push(b.clone()) }
+        // What is on a remote is newer than what is here.
+        for line in stdout_of(s.root, ask).split("\n") {
+            if line.starts_with("refs/remotes/") { found = line[13..].clone(); break }
+            if line.len() > 0 && found == s.trunk { found = line[11..].clone() }
+        }
+    }
+    s.family.homes.push((fork, found.clone()))
+    found
 }
 
 /// Reads the repository that holds `cwd`, or `None` outside one.
@@ -405,7 +472,7 @@ pub fn load(cwd: str, hint: Hint = Hint {}) -> Option<Snapshot> needs { std.sys.
         ["rev-list", "--header", "-n", "${hint.depth}", "HEAD"],
         ["for-each-ref", "--format=%(refname) %(symref) %(objectname)", "refs/remotes/*/HEAD", "refs/remotes/*/main", "refs/remotes/*/master"],
         ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"],
-        ["config", "--get-regexp", "^(core\\.editor|user\\.email|commit\\.gpgsign|hotfoot\\.(motion|icons|theme)|merge\\..*\\.driver)$$"],
+        ["config", "--get-regexp", "^(core\\.editor|user\\.email|commit\\.gpgsign|hotfoot\\.(motion|icons|theme|base)|merge\\..*\\.driver)$$"],
         ["stash", "list", "--format=%gd%x00%gs"],
     ])
     let dirs = first[0].split("\n")
@@ -428,6 +495,7 @@ pub fn load(cwd: str, hint: Hint = Hint {}) -> Option<Snapshot> needs { std.sys.
         if f[0] == "commit.gpgsign" { s.signs = f.len() < 2 || !off(f[1]) }
         if f.len() == 2 && f[0] == "hotfoot.motion" { s.motion = !off(f[1]) }
         if f.len() == 2 && f[0] == "hotfoot.icons" { s.icons = !off(f[1]) }
+        if f.len() == 2 && f[0] == "hotfoot.base" { s.lasting.push(f[1].trim().clone()) }
         if f.len() == 2 && f[0] == "hotfoot.theme" { s.theme = f[1].trim().clone() }
         if f.len() == 2 && f[0].starts_with("merge.") { merge_lines.push(line.clone()) }
     }
@@ -441,7 +509,7 @@ pub fn load(cwd: str, hint: Hint = Hint {}) -> Option<Snapshot> needs { std.sys.
         s.at = at
         s.of = of
     }
-    place(mut s, hint.base)
+    place(mut s, hint.base, first[4], hint.family)
     // `gh pr checkout` follows a fork by its address, which git keeps no remote branch for.
     if s.upstream.len() == 0 && hint.head.len() > 0 && s.branch != "(detached)" {
         s.upstream = hint.name.clone()
@@ -493,17 +561,32 @@ pub fn load(cwd: str, hint: Hint = Hint {}) -> Option<Snapshot> needs { std.sys.
     let fixed = asks.len()
     if s.stack is .Some(stack) {
         for i in 0..stack.branches.len() {
-            let below = stack.below(i)
-            if s.trunk.len() > 0 && below == local_name(s.trunk) { below = s.trunk.clone() }
-            asks.push(["rev-list", "--count", "${stack.branches[i].branch}..$below"])
+            asks.push(["rev-list", "--count", "${stack.branches[i].branch}..${stack.goes_on(i)}"])
         }
     }
+    let layers = asks.len()
+    for ask in above_asks(s, hint.depth) { asks.push(ask.clone()) }
+    let down = asks.len()
+    let ground = if s.stack is .Some(stack) { stack.on.clone() } else { "" }
+    if ground.len() > 0 && s.base != ground {
+        asks.push(["rev-list", "-n", "${hint.depth}", "$ground..HEAD"])
+        asks.push(["rev-list", "-n", "${hint.depth}", "$ground..HEAD", "--not", "--remotes"])
+    }
     let second = batch(s.root, asks)
-    let ahead = hashes(second[0])
+    let own = hashes(second[0])
+    let ahead = own.clone()
     let unpushed = hashes(second[1])
     let nowhere = hashes(second[3])
+    s.floor = s.base.clone()
+    if second.len() > down + 1 && in_line(s, hashes(second[down]), first[4]) {
+        ahead = hashes(second[down])
+        nowhere = hashes(second[down + 1])
+        if upstream == s.base { unpushed = hashes(second[down]) }
+        s.floor = ground
+    }
     for i in 0..s.commits.len() {
         s.commits[i].ahead = ahead.contains(s.commits[i].hash)
+        s.commits[i].beneath = s.commits[i].ahead && !own.contains(s.commits[i].hash)
         s.commits[i].unpushed = unpushed.contains(s.commits[i].hash)
         s.commits[i].afar = s.commits[i].ahead && !nowhere.contains(s.commits[i].hash)
     }
@@ -535,8 +618,73 @@ pub fn load(cwd: str, hint: Hint = Hint {}) -> Option<Snapshot> needs { std.sys.
             seen.branches[i].stale = !seen.branches[i].merged() && (std.num.parse_u64(second[fixed + i].trim()) ?? 0) > 0
         }
         s.stack = .Some(seen)
+        if down > layers && second.len() >= down { find_above(mut s, second[layers..down].to_vec(), first[4], hint.depth) }
     }
     .Some(s)
+}
+
+/// The unmerged branches of the stack that are under this one.
+priv fn lower(s: Snapshot) -> Vec<str> {
+    let .Some(stack) = s.stack else { return [] }
+    let out: Vec<str> = []
+    for i in 0..stack.index_of(s.branch) ?? 0 { if !stack.branches[i].merged() { out.push(stack.branches[i].branch.clone()) } }
+    out
+}
+
+/// Whether each of those ends at one of the commits `own`, or at main.
+priv fn in_line(s: Snapshot, own: Set<str>, refs: str) -> bool {
+    for name in lower(s) { if !own.contains(ref_oid("", refs, name)) { return false } }
+    true
+}
+
+/// The places in the stack of the unmerged branches above this one, from the bottom.
+priv fn higher(s: Snapshot) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.operation != .None { return out }
+    let .Some(stack) = s.stack else { return out }
+    let .Some(mine) = stack.index_of(s.branch) else { return out }
+    if stack.branches[mine].merged() { return out }
+    for i in mine + 1..stack.branches.len() { if !stack.branches[i].merged() { out.push(i) } }
+    out
+}
+
+/// Asks for the commits of each branch above this one, and then for those that no remote branch has.
+priv fn above_asks(s: Snapshot, depth: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let .Some(stack) = s.stack else { return out }
+    let nowhere: Vec<str> = ["rev-list"]
+    for i in higher(s) {
+        out.push(["rev-list", "--header", "-n", "$depth", "refs/heads/${stack.below(i)}..refs/heads/${stack.branches[i].branch}"])
+        nowhere.push("refs/heads/${stack.branches[i].branch}")
+    }
+    if out.len() == 0 { return out }
+    for w in ["--not", "HEAD", "--remotes"] { nowhere.push(w.clone()) }
+    out.push(nowhere)
+    out
+}
+
+/// Reads the answers to `above_asks`, up to the first branch that doesn't have all of the one below
+/// it, that has a merge, or that has more commits than were asked for.
+priv fn find_above(mut s: Snapshot, said: Vec<str>, refs: str, depth: u64) {
+    let .Some(stack) = s.stack else { return }
+    let going = higher(s)
+    if said.len() != going.len() + 1 { return }
+    let nowhere = hashes(said[going.len()])
+    for k in 0..going.len() {
+        let b = stack.branches[going[k]].clone()
+        let tip = ref_oid("", refs, b.branch)
+        let own = parse_commits(said[k])
+        if b.stale || tip.len() == 0 || own.len() >= depth || own.find_index({ c => c.parents != 1 }) is .Some(_) { return }
+        for i in 0..own.len() {
+            own[i].ahead = true
+            own[i].unpushed = true
+            own[i].afar = !nowhere.contains(own[i].hash)
+        }
+        for i in 0..s.over.len() { s.over[i].at += own.len() }
+        if (try s.over.insert(0, Over { branch: b.branch.clone(), at: 0, tip })) is .Err(_) { return }
+        own.append_move(std.mem.replace(mut s.above, []))
+        s.above = own
+    }
 }
 
 /// Finds the branches between this one and its base. `refs` has a hash and a ref on each line.
@@ -551,8 +699,9 @@ priv fn find_under(mut s: Snapshot, refs: str) needs { std.sys.Process, std.sys.
         let f = line.splitn(" ", 2)
         if f.len() != 2 || !own.contains(f[0]) || !f[1].starts_with("refs/heads/") { continue }
         let name = f[1][11..].clone()
+        // The stack lists the other ones of its own, and `over` has those above.
         let stacked = s.stack is .Some(stack) && stack.index_of(name) is .Some(_)
-        if name != s.branch && name != main && !stacked { there.push((f[0].clone(), name.clone(), created(s.common_dir, name))) }
+        if name != s.branch && name != main && (!stacked || lower(s).contains(name)) { there.push((f[0].clone(), name.clone(), created(s.common_dir, name))) }
     }
     if there.len() == 0 { return }
     // A branch that was merged into this one is not under it.
@@ -564,7 +713,7 @@ priv fn find_under(mut s: Snapshot, refs: str) needs { std.sys.Process, std.sys.
         for (hash, name, at) in there {
             // At the same commit, only an older branch can be what this one started from.
             // In a stack that is known already.
-            if hash == s.commits[i].hash && (i > 0 || (s.stack is .None && at != UNKNOWN && at <= mine)) { here.push((name.clone(), at)) }
+            if hash == s.commits[i].hash && (i > 0 || lower(s).contains(name) || (s.stack is .None && at != UNKNOWN && at <= mine && local_name(s.upstream) != s.branch)) { here.push((name.clone(), at)) }
         }
         here.sort_by { a, b => a.1.cmp(b.1) }
         for k in 0..here.len() { s.under.push(Under { branch: here[k].0.clone(), at: i, first: k == 0 }) }

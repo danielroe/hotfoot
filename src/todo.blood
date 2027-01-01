@@ -36,8 +36,12 @@ pub fn edit(text: str, change: Change, hash: str, detail: str) -> Option<str> {
     match change {
         .Drop => lines[i] = "drop ${lines[i][5..]}",
         .Fold => {
-            if lines[0..i].find_index({ l => is_pick(l) }) is .None { return .None }
-            lines[i] = "fixup ${lines[i][5..]}"
+            let into = i
+            while into > 0 && !is_pick(lines[into - 1]) { into -= 1 }
+            if into == 0 { return .None }
+            let line = "fixup ${lines[i][5..]}"
+            // Before the lines that move other branches there, so that they get the result.
+            if (try lines.remove(i)) is .Err(_) || (try lines.insert(into, line)) is .Err(_) { return .None }
         }
         .Over | .Into => {
             let line = lines[i].clone()

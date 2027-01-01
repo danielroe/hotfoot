@@ -7,7 +7,7 @@ pub fn App.ask_transfer(mut a: App, hash: str, keep: bool) needs { std.sys.Proce
         let f = line.split("\t")
         if f.len() != 3 || f[0] == a.repo.branch { continue }
         let under = a.repo.under.find_index({ u => u.branch == f[0] }) is .Some(_)
-        items.push(hotfoot.pick.Item { value: f[0].clone(), detail: if under { "under this branch" } else if f[1].len() > 0 { "in ${short_place(f[1])}" } else { f[2].clone() } })
+        items.push(hotfoot.pick.Item { value: f[0].clone(), detail: if under { "under this branch" } else if a.repo.over.find_index({ o => o.branch == f[0] }) is .Some(_) { "above this branch" } else if f[1].len() > 0 { "in ${short_place(f[1])}" } else { f[2].clone() } })
     }
     let verb = if keep { "Copy" } else { "Move" }
     a.mode = .Pick {
@@ -25,6 +25,15 @@ pub fn App.transfer(mut a: App, hash: str, target: str, keep: bool) -> Effect ne
     if parent.len() == 0 { a.complain("The first commit can't go to another branch"); return .None }
     let tip = a.read(["rev-parse", "--verify", "--quiet", "refs/heads/$target"])
 
+    if a.slot_above(hash, target) is .Some(slot) {
+        if keep { a.say("$target has it already"); return .None }
+        return a.put_across(hash, slot, true)
+    }
+    if hotfoot.lineage.down(a.repo.family.links, target).contains(a.repo.branch) && tip.len() > 0 && a.read(["merge-base", "$hash", "$tip"]) == hash {
+        // Without the commit here, it would be gone from there as well.
+        a.complain(if keep { "$target has it already" } else { "More than one branch is on this one, so switch to $target and move it up from there" })
+        return .None
+    }
     if a.repo.under.find_index({ u => u.branch == target }) is .Some(k) {
         let at = a.repo.under[k].at
         if at <= i { a.say("$target has it already"); return .None }

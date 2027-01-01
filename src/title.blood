@@ -21,6 +21,8 @@ pub fn App.title(a: App, pane: Pane) -> str {
             .Some(.Commit(i)) => a.repo.commits[i].subject.clone(),
             .Some(.File(i)) => if a.repo.files[i].from.len() > 0 { "${a.repo.files[i].from} \u{2192} ${a.repo.files[i].path}" } else { a.repo.files[i].path.clone() },
             .Some(.Dir(i)) => a.dirs[i].path.clone(),
+            .Some(.Above(i)) => a.repo.above[i].subject.clone(),
+            .Some(.Aboves) => "Above this branch",
             .Some(.Stashes) => "Stashes",
             .Some(.Stash(i)) => a.repo.stashes[i].subject.clone(),
             .Some(.Branch(i)) => a.stack_branch(i),

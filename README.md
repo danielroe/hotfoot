@@ -9,7 +9,8 @@ hotfoot shows your branch as a single column, with a diff in a separate pane. Yo
 - See conflicts before you merge or rebase, and resolve them in the diff.
 - See unsigned commits, and resign them in place.
 - Push a whole branch or a single commit to any branch, without checking it out.
-- Check out, follow and merge pull requests, and work with [stacks](https://github.com/github/gh-stack) of them.
+- Check out, follow and merge pull requests.
+- Stack branches on each other. See the whole stack from any of them, move commits between them, and push them all at once. The branches above follow when you rewrite one.
 - Compare and view images in terminals with Kitty graphics.
 
 git operations are powered under the hood by `git` or `gh`.
@@ -30,10 +31,10 @@ mise use -g github:danielroe/hotfoot
 
 Or download an archive for macOS or Linux from the [releases page](https://github.com/danielroe/hotfoot/releases).
 
-You need Git 2.38 or newer. Two more tools are optional:
+You need Git 2.40 or newer. Two more tools are optional:
 
 - [`gh`](https://cli.github.com) for pull requests and forks
-- `gh extension install github/gh-stack` for stacks
+- [`gh stack`](https://github.com/github/gh-stack) to link the pull requests of a stack on GitHub: `gh extension install github/gh-stack`
 
 Then run `hotfoot` in a repository, and press <kbd>?</kbd> to see the keys.
 
@@ -91,6 +92,7 @@ Settings live in your git config:
 git config --global hotfoot.theme light   # or dark (the default), or ansi for your terminal's own colours
 git config --global hotfoot.icons false   # if you don't use a Nerd Font
 git config --global hotfoot.motion false  # no animation
+git config --add hotfoot.base staging-2   # a branch to stack on, and never to rewrite or push as part of a stack
 ```
 
 Terminals without truecolor always get the `ansi` theme.

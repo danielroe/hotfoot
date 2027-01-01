@@ -41,7 +41,9 @@ pub fn App.nudge(a: App) -> str {
         .Fetch => if s.unfetched || s.rewritten.theirs > 0 { out.push("p pull") } else if s.behind_base > 0 { out.push("u rebase onto ${s.base}") },
         .Commit | .Amend | .Rebase | .Sign | .Split | .Uncommit | .Transfer | .Pull => {
             let own = s.commits.find_index({ c => c.ahead && !c.pushed() }) is .Some(_)
-            if s.branch != "(detached)" && (if s.upstream.len() > 0 { s.to_push > 0 } else { s.trunk.len() > 0 && own }) { out.push("P push") }
+            if a.left_below().len() > 0 { out.push("s put ${std.text.join(a.left_below(), ", ")} back on top") }
+            else if s.stack is .Some(_) && (a.done.starts_with("Moved ") || a.done.contains(", and restacked ")) { out.push("s push the stack") }
+            else if s.branch != "(detached)" && (if s.upstream.len() > 0 { s.to_push > 0 } else { s.trunk.len() > 0 && own }) { out.push("P push") }
             if a.undoable { out.push("z undo") }
         }
         _ => (),

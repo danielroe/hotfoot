@@ -11,7 +11,7 @@ priv fn question(a: hotfoot.app.App) -> str { hotfoot.history_tests.question(a) 
 priv fn listed(a: hotfoot.app.App) -> str {
     let out: Vec<str> = []
     for l in a.lines {
-        if l is .Heading(text) { if text == "origin/main" { break }; out.push("[$text]") }
+        if l is .Heading(text) { if text == "origin/main" { break }; if !text.starts_with("Stack on") { out.push("[$text]") } }
         if l is .Item(e) && a.entries[e] is .Commit(i) { out.push(a.repo.commits[i].subject.clone()) }
     }
     std.text.join(out, " ")
@@ -66,7 +66,7 @@ test "s makes a stack of remote branches, with local ones that follow them made 
         let .Menu { choices, .. } = a.mode else { assert false; return }
         let labels: Vec<str> = []
         for c in choices { labels.push(c.label.clone()) }
-        assert labels == ["\u{2713} origin/a", "\u{2713} origin/b", "\u{2713} origin/c", "start a stack of these, and go on in c"]
+        assert labels == ["\u{2713} origin/a", "\u{2713} origin/b", "\u{2713} origin/c", "start a stack of these, and go on in c", "new branch on top of feat"]
         let effect = a.key(.Changes, 'i', 0)
         for (branch, subject) in [("a", "one"), ("b", "two"), ("c", "three")] {
             let .Run { task, argv } = effect else { assert false; return }
@@ -75,7 +75,10 @@ test "s makes a stack of remote branches, with local ones that follow them made 
             assert git(work, ["log", "-1", "--format=%s", "$branch"]) == subject
             effect = a.finished(task, true, "", "")
         }
-        assert effect is .Run { argv, .. } && argv == ["gh", "stack", "init", "a", "b", "c"]
+        assert effect is .Run { argv, .. } && argv == ["git", "switch", "c"]
+        hotfoot.history_tests.drive(mut a, move effect)?
+        let .Some(s) = a.repo.stack else { assert false; return }
+        assert s.open() == ["a", "b", "c"] && listed(a) == "[origin/c] three [On b] two [On a] one"
     }
 }
 
@@ -87,11 +90,12 @@ test "without the last remote branch this one stays on top, and what has a local
         let _ = git(a.repo.root, ["branch", "a", "origin/a"])
         a.refresh()
         assert listed(a) == "[origin/c] three [origin/b] two [On a] one"
-        press(mut a, "s3")?
+        press(mut a, "si2")?
         let first = a.key(.Changes, 'i', 0)
         assert first is .Run { argv, .. } && argv == ["git", "branch", "--track", "b", "origin/b"]
-        let .Run { argv, .. } = a.finished(.Stack, true, "", "") else { assert false; return }
-        assert argv == ["gh", "stack", "init", "a", "b", "feat"]
+        hotfoot.history_tests.drive(mut a, move first)?
+        let .Some(s) = a.repo.stack else { assert false; return }
+        assert s.open() == ["a", "b", "feat"]
     }
 }
 

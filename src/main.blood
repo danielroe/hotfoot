@@ -35,6 +35,7 @@ pub fn main() -> u8 {
                 }
                 watched { w => hotfoot.host.run(p.0, p.1, w) }
             }
+            "replay" => hotfoot.replay.run(args[1..].to_vec()),
             "edit-todo" => hotfoot.todo.run(args[1..].to_vec()),
             "--version" | "-V" | "-v" => print("hotfoot $VERSION\n"),
             "--help" | "-h" => print("$USAGE\n"),

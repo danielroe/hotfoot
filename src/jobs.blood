@@ -12,7 +12,7 @@ const DRAIN_SHOW_NS: u64 = 3_000_000
 pub const SLOW_NS: u64 = 150_000_000
 
 /// Tasks that nobody asked for, so they run beside the others and fail without a word.
-pub const BACKGROUND: [hotfoot.app.Task; 11] = [.Show, .Past, .Popup, .Poll, .Belong, .MergeTree, .Verify, .PullRequest, .Merging, .PullList, .StackView]
+pub const BACKGROUND: [hotfoot.app.Task; 12] = [.Show, .Past, .Popup, .Poll, .Belong, .MergeTree, .Verify, .PullRequest, .Merging, .PullList, .StackView, .Protected]
 
 pub linear struct Job {
     child: std.sys.IoChild
@@ -38,7 +38,7 @@ pub fn start(mut jobs: Vec<Job>, app: u64, task: hotfoot.app.Task, cmd: std.sys.
     }
     let limited = cmd.clone()
     if task == .Fetch { limited.timeout_ns = FETCH_NS }
-    if task is .PullRequest | .Merging | .PullList | .StackView | .Show | .MergeTree | .Poll | .Belong { limited.timeout_ns = LOOK_UP_NS }
+    if task is .PullRequest | .Merging | .PullList | .StackView | .Show | .MergeTree | .Poll | .Belong | .Protected { limited.timeout_ns = LOOK_UP_NS }
     try {
         let child = std.sys.spawn_io(limited, options)?
         jobs.push_linear(Job { child, app, task, since: std.sys.Clock.now() })

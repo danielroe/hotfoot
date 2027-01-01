@@ -61,7 +61,7 @@ pub fn App.remember(mut a: App, steps: Vec<Step>, label: str) needs { std.sys.Pr
     let moves = false
     let soft = false
     for s in steps {
-        if s.task is .Commit | .Amend | .Sign | .Pull | .Rebase | .Stack | .Split | .Uncommit | .Transfer { moves = true }
+        if s.task is .Commit | .Amend | .Sign | .Pull | .Rebase | .Stack | .Split | .Uncommit | .Transfer | .Restack { moves = true }
         if s.task is .Commit | .Amend | .Split | .Uncommit { soft = true }
     }
     let made = ""

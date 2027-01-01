@@ -17,7 +17,7 @@ priv fn log(work: str, range: str) -> str needs { std.sys.Process } { hotfoot.hi
 priv fn listed(a: hotfoot.app.App) -> str {
     let out: Vec<str> = []
     for l in a.lines {
-        if l is .Heading(t) { if t == "origin/main" { break }; out.push("[$t]") }
+        if l is .Heading(t) { if t == "origin/main" { break }; if !t.starts_with("Stack on") { out.push("[$t]") } }
         if l is .Item(e) && a.entries[e] is .Commit(i) { out.push(a.repo.commits[i].subject.clone()) }
     }
     std.text.join(out, " ")
@@ -217,7 +217,7 @@ test "a commit that another branch has already is only dropped, and one that con
         press(mut a, "wbclash\n")?
         assert a.failed && a.message.contains("conflicts with clash in five.txt") && git(work, ["rev-parse", "HEAD"]) == head
         press(mut a, "wbahead\n")?
-        assert hotfoot.history_tests.question(a).starts_with("ahead has ")
+        assert hotfoot.history_tests.question(a).ends_with(" to ahead?")
         press(mut a, "y")?
         assert log(work, "low..top") == "four,three" && log(work, "low..ahead") == "six,five,four,three"
     }

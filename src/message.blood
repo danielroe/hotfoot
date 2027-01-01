@@ -4,7 +4,7 @@ namespace hotfoot.app
 /// The selected commit, when it can be rewritten.
 pub fn App.chosen_commit(mut a: App) -> Option<str> {
     if !a.on_branch() { return .None }
-    let .Some(.Commit(i)) = a.selected() else { a.complain("Select a commit first"); return .None }
+    let .Some(.Commit(i)) = a.selected() else { a.ask_for_commit(); return .None }
     let hash = a.repo.commits[i].hash.clone()
     if a.rewritable(hash, 0) is .None { .None } else { .Some(hash) }
 }
@@ -59,6 +59,14 @@ pub fn App.edit_message(mut a: App, hash: str) -> Effect needs { std.sys.Process
     }
     a.remember([act(.Amend, argv)], "Reworded")
     if a.before is .Some(b) { a.before = .Some(Before { label: b.label.clone(), soft: b.soft, branches: b.branches.clone(), editing: true }) }
+    // The editor runs outside of hotfoot's own steps, so what comes after it does too.
+    if a.restack_step(false) is .Some(s) {
+        let rest: Vec<str> = []
+        for w in s.argv { rest.push(hotfoot.todo.quote(w)) }
+        let both: Vec<str> = ["sh", "-c", "\"$$@\" && exec ${std.text.join(rest, " ")}", "-"]
+        both.append_move(argv)
+        argv = both
+    }
     .Shell { label: "commit message", argv }
 }
 

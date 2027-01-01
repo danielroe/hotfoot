@@ -1,0 +1,116 @@
+/// The branches of a stack that build on this one: their commits in the list, moving commits
+/// between them and this branch, and keeping them on top of it when it is rewritten.
+namespace hotfoot.app
+
+/// How many commits are in the branches above this one.
+pub fn App.height(a: App) -> u64 { a.repo.above.len() }
+
+/// A commit of the stack by its place from the top: first those above this branch, then its own.
+pub fn App.chain(a: App, i: u64) -> hotfoot.repo.Commit {
+    let n = a.height()
+    if i < n { a.repo.above[i].clone() } else { a.repo.commits[i - n].clone() }
+}
+
+pub fn App.chain_at(a: App, hash: str) -> Option<u64> {
+    if a.repo.above.find_index({ c => c.hash == hash }) is .Some(i) { return .Some(i) }
+    let i = a.repo.commits.find_index({ c => c.hash == hash })?
+    .Some(a.height() + i)
+}
+
+/// The entry for a place in `chain`.
+pub fn App.entry_at(a: App, i: u64) -> Entry {
+    let n = a.height()
+    if i < n { .Above(i) } else { .Commit(i - n) }
+}
+
+pub fn App.commit_of(a: App, e: Entry) -> Option<hotfoot.repo.Commit> {
+    match e {
+        .Commit(i) => .Some(a.repo.commits[i].clone()),
+        .Above(i) => .Some(a.repo.above[i].clone()),
+        _ => .None,
+    }
+}
+
+/// The branch that the commit `i` above this branch is in.
+pub fn App.home_of(a: App, i: u64) -> str {
+    let name = ""
+    for o in a.repo.over { if o.at <= i { name = o.branch.clone() } }
+    name
+}
+
+/// Says why a key does nothing without a commit of this branch.
+pub fn App.ask_for_commit(mut a: App) {
+    if a.selected() is .Some(.Above(i)) { a.complain("That commit is in ${a.home_of(i)}: switch to it first, or move the commit with space"); return }
+    a.complain("Select a commit first")
+}
+
+/// Lists the commits above this branch, or only counts them again.
+pub fn App.fold_above(mut a: App) {
+    a.above_folded = !a.above_folded
+    a.rearrange()
+}
+
+pub fn App.above_list(a: App) -> str {
+    let out: Vec<str> = []
+    for i in 0..a.height() { out.push("${a.repo.above[i].short()}  ${a.repo.above[i].subject}  (${a.home_of(i)})") }
+    std.text.join(out, "\n")
+}
+
+pub fn App.arrange_above(mut a: App) {
+    if a.repo.forks.len() > 0 {
+        if a.lines.len() > 0 { a.lines.push(.Blank) }
+        let on = if a.repo.over.len() > 0 { a.repo.over[0].branch.clone() } else { "this branch" }
+        a.lines.push(.Heading("${std.text.join(a.repo.forks, ", ")}: each on $on"))
+    }
+    if a.height() == 0 { return }
+    if a.lines.len() > 0 { a.lines.push(.Blank) }
+    a.lines.push(.Item(a.entries.len()))
+    a.entries.push(.Aboves)
+    if a.above_folded { return }
+    for i in 0..a.height() {
+        for o in a.repo.over {
+            if o.at != i || a.home_of(i) != o.branch { continue }
+            if i > 0 { a.lines.push(.Blank) }
+            a.lines.push(.Heading("On ${o.branch}"))
+        }
+        a.lines.push(.Item(a.entries.len()))
+        a.entries.push(.Above(i))
+    }
+}
+
+/// The step that has hotfoot replay commits.
+pub fn App.replay_step(mut a: App, task: Task, mode: hotfoot.replay.Mode, onto: str, words: Vec<str>) -> Option<Step> needs { std.sys.Process } {
+    let program = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { a.complain("Could not find hotfoot itself"); return .None } }
+    let argv: Vec<str> = [program, "replay", mode.word(), onto.clone()]
+    for w in words { argv.push(w.clone()) }
+    .Some(act(task, argv))
+}
+
+/// `steps` with the one that restacks the branches above, if they can rewrite this one and don't have
+/// it yet. During a rebase that has stopped, that is the one from when it began.
+pub fn App.with_restack(mut a: App, steps: Vec<Step>) -> Vec<Step> needs { std.sys.Process } {
+    let out = steps.clone()
+    if a.repo.operation == .None {
+        a.restack = .None
+        a.links = a.repo.family.links.clone()
+        // A replay has all of the line in it, and brings its own step for what else is on that.
+        if steps.find_index({ s => s.argv.len() > 1 && s.argv[1] == "replay" && s.task == .Transfer }) is .Some(_) { return out }
+        for s in steps {
+            if s.task == .Restack { a.restack = .Some(s.clone()); return out }
+        }
+        for s in steps {
+            if s.task is .Amend | .Sign | .Pull | .Rebase | .Split | .Uncommit | .Transfer { a.restack = a.restack_step(false); break }
+        }
+    }
+    if a.restack is .Some(s) { out.push(s.clone()) }
+    out
+}
+
+/// Notes what the restack did, and answers the task that it came after.
+pub fn App.restacked(mut a: App, names: str) -> Task {
+    let moved = names.trim()
+    if a.done == "Restacked" { a.done = if moved.len() > 0 { "Restacked $moved" } else if a.main_task == .Rebase { "Restacked" } else { "Every branch is in line already" } }
+    else if moved.len() > 0 { a.done = "${a.done}, and restacked $moved" }
+    a.restack = .None
+    a.main_task
+}

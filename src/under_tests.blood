@@ -9,7 +9,7 @@ priv fn commit(dir: str, name: str) needs { std.sys.Host } fails { std.sys.IoErr
 
 priv fn headings(a: hotfoot.app.App) -> str {
     let out: Vec<str> = []
-    for line in a.lines { if line is .Heading(text) { out.push(text.clone()) } }
+    for line in a.lines { if line is .Heading(text) && !text.starts_with("Stack on") { out.push(text.clone()) } }
     std.text.join(out, "; ")
 }
 
@@ -63,7 +63,7 @@ test "a newer branch at the same commit is not under this one, nor is one that w
     }
 }
 
-test "a new stack starts with the branches under this one, and each can be left out" {
+test "branches on each other are a stack without gh, and a spare at the same commit isn't in it" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.new()?
         defer { let _ = try std.r#test.TempDir.close(move t) }
@@ -78,16 +78,10 @@ test "a new stack starts with the branches under this one, and each can be left 
         date(work, "spare", 200)?
         a.refresh()
         assert headings(a) == "On this branch; On middle, spare; On feat; origin/main"
+        let .Some(s) = a.repo.stack else { assert false; return }
+        assert s.open() == ["feat", "middle", "top"] && !s.known && s.on == "origin/main" && a.repo.base == "origin/main"
         let _ = a.key(.Changes, 's', 0)
-        assert labels(a) == "\u{2713} feat; \u{2713} middle;   spare; start a stack of these, with top on top"
-        let .Run { argv, .. } = a.key(.Changes, 'i', 0) else { assert false; return }
-        assert argv == ["gh", "stack", "init", "feat", "middle", "top"]
-        a.busy = .None
-
-        let _ = a.key(.Changes, 's', 0)
-        for k in b"123" { let _ = a.key(.Changes, k.to_u32(), 0) }
-        let .Run { argv: other, .. } = a.key(.Changes, 'i', 0) else { assert false; return }
-        assert other == ["gh", "stack", "init", "spare", "top"]
+        assert labels(a) == "new branch on top; restack every branch on origin/main; push every branch; open and link the pull requests on GitHub"
     }
 }
 

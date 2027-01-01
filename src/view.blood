@@ -112,7 +112,7 @@ priv fn paint_changes(mut g: terminal.Grid, r: Rect, mut a: hotfoot.app.App, act
                 paint_entry(mut g, r, top + y, a, e, active, pal)
                 light_matches(mut g, r, top + y, a.sought(.Changes), pal)
                 // An age is said once for the commits that share it.
-                let old = if a.entries[e] is .Commit(n) { age(a.now, a.repo.commits[n].time) } else { "" }
+                let old = if a.entries[e] is .Commit(_) | .Above(_) && a.commit_of(a.entries[e]) is .Some(c) { age(a.now, c.time) } else { "" }
                 if old.len() > 0 && old != above && r.w > 0 {
                     let under = terminal.cell_style(g, r.x + r.w - 1, r.y + top + y).bg
                     let _ = put_right(mut g, r, top + y, old, hotfoot.theme.style(pal.dim, under))
@@ -195,7 +195,7 @@ priv fn paint_branch(mut g: terminal.Grid, r: Rect, a: hotfoot.app.App, pal: hot
         if s.rewritten.theirs > 0 { facts.push(("\u{2193}${s.rewritten.theirs}", hotfoot.theme.style(pal.cyan, bg))) }
     }
     let unsigned: u64 = 0
-    for c in s.commits { if c.ahead && c.signature == .Unsigned { unsigned += 1 } }
+    for c in s.commits { if c.ahead && !c.beneath && c.signature == .Unsigned { unsigned += 1 } }
     if unsigned > 0 { facts.push(("${hotfoot.icon.signature(.Unsigned, s.icons, pal).0} $unsigned", hotfoot.theme.style(pal.yellow, bg))) }
 
     // The facts stay in view beside a long name.
@@ -272,6 +272,17 @@ priv fn paint_entry(mut g: terminal.Grid, r: Rect, y: u64, a: hotfoot.app.App, e
         } else {
             paint_commit(mut g, r, y, a, i, bg, pal)
         },
+        .Aboves => {
+            let x = put(mut g, r, 1, y, if a.above_folded { "\u{25b8}" } else { "\u{25be}" }, hotfoot.theme.style(pal.muted, bg)) + 1
+            let _ = put(mut g, r, x, y, "Above this branch ${a.height()}", hotfoot.theme.style(pal.muted, bg))
+        }
+        .Above(i) => {
+            let c = a.repo.above[i]
+            let middle = Rect { x: r.x, y: r.y, w: std.u64.saturating_sub(r.w, 6), h: r.h }
+            let from = kind_end(c.subject)
+            let x = put(mut g, middle, 1, y, c.subject[0..from].clone(), hotfoot.theme.style(pal.faint, bg))
+            let _ = put(mut g, middle, x, y, c.subject[from..].clone(), hotfoot.theme.style(if c.pushed() { pal.dim } else { pal.muted }, bg))
+        }
         .Pull => if a.pull_request is .Some(p) {
             paint_pull(mut g, r, y, a, p, bg, pal)
             if a.cheer() is .Some(part) { paint_light(mut g, r, y, p, a.repo.icons, part, bg, pal) }
@@ -878,6 +889,8 @@ pub fn hints(a: hotfoot.app.App, pane: hotfoot.app.Pane) -> str {
         .Stashes => if a.stashes_open { "enter fold   Z stash   ? help" } else { "enter list them   Z stash   ? help" },
         .Stash(_) => "space pop/apply/drop   d drop   tab read   ? help",
         .Commit(i) => if a.belongs(a.repo.commits[i].hash) > 0 { "A add the staged lines, last changed here   r reword   f fold   space move   w more\u{2026}   ? help" } else if a.repo.commits[i].ahead { "r reword   f fold   space move   A add staged   w more\u{2026}   z undo   ? help" } else { "tab read   f fetch   p pull   b branches and PRs   ? help" },
+        .Aboves => if a.above_folded { "enter list them   s stack   ? help" } else { "enter fold   s stack   ? help" },
+        .Above(_) => "space move   tab read   s stack   ? help",
         .Branch(_) => "enter switch to it   s stack   u restack   ? help",
         .Pull => "tab read   m merge\u{2026}   o browser   P push   b branches and PRs   ? help",
     }

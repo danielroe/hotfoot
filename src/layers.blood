@@ -1,0 +1,188 @@
+/// What can be done with a whole stack: putting every branch back on the one below, pushing all of
+/// them, and adding one. This is all plain git. Only linking the pull requests takes `gh stack`.
+namespace hotfoot.app
+
+priv fn joined(names: Vec<str>) -> str {
+    if names.len() < 2 { return std.text.join(names, "") }
+    "${std.text.join(names[0..names.len() - 1].to_vec(), ", ")} and ${names[names.len() - 1]}"
+}
+
+/// The step that puts the branches that are on this one, or on one under it, back on top once those
+/// have been rewritten. Those that were behind before only come along with `all`.
+pub fn App.restack_step(mut a: App, all: bool) -> Option<Step> needs { std.sys.Process } {
+    if a.repo.operation != .None { return .None }
+    let line = hotfoot.lineage.down(a.repo.family.links, a.repo.branch)
+    let words = hotfoot.lineage.around(a.repo.family.links, line, all)
+    words.append_move(a.copies(line, words))
+    if words.len() == 0 { return .None }
+    a.replay_step(.Restack, .Most, "refs/heads/${a.repo.branch}", words)
+}
+
+/// The words that leave every branch where it is that ends at a commit of this one, and that is
+/// neither in `line` nor moved by `words`. git moves
+/// those along in a rebase, and a copy that is kept for safety would be lost by that.
+priv fn App.copies(a: App, line: Vec<str>, words: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    if hotfoot.lineage.find(a.repo.family.links, a.repo.branch) is .None { return out }
+    for row in a.read(["for-each-ref", "--format=%(refname:lstrip=2) %(objectname)", "--merged", "HEAD", "--no-merged", "${a.repo.trunk}", "refs/heads"]).split("\n") {
+        let f = row.split(" ")
+        if f.len() == 2 && !line.contains(f[0]) && !words.contains(hotfoot.replay.target(f[0], f[1])) { out.push(hotfoot.replay.keep(f[0], f[1])) }
+    }
+    out
+}
+
+/// Whether a branch moves along when commits of this one do.
+pub fn App.in_step(a: App, branch: str) -> bool {
+    hotfoot.lineage.find(a.repo.family.links, a.repo.branch) is .None || hotfoot.lineage.down(a.repo.family.links, a.repo.branch).contains(branch) || a.repo.over.find_index({ o => o.branch == branch }) is .Some(_)
+}
+
+/// The branches on top of this one that aren't on its last commit.
+pub fn App.left_below(a: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in hotfoot.lineage.on_top(a.repo.family.links, a.repo.branch) { if a.repo.family.links[i].stale { out.push(a.repo.family.links[i].branch.clone()) } }
+    out
+}
+
+/// Puts the branches above back on top of this one, and leaves this one and main alone.
+pub fn App.restack_above(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Some(s) = a.restack_step(true) else { a.say("Nothing is on top of this branch"); return .None }
+    a.begin([s], "Restacked")
+}
+
+pub fn App.ask_restack(mut a: App, s: hotfoot.stack.Stack) needs { std.sys.Process } {
+    let links = a.repo.family.links.clone()
+    let steps: Vec<Step> = []
+    let remote = s.on.split("/")[0].clone()
+    if s.on.contains("/") && a.read(["remote"]).split("\n").contains(remote) { steps.push(act(.Fetch, ["git", "fetch", remote, hotfoot.repo.local_name(s.on)])) }
+
+    let open = s.open()
+    let under: Vec<str> = []
+    let direct = true
+    for b in hotfoot.lineage.down(links, a.repo.branch) {
+        if open.contains(b) { under.push(b.clone()) } else { direct = false }
+        if hotfoot.lineage.find(links, b) is .Some(i) { if links[i].stale { direct = false } } else { direct = false }
+    }
+    let (_, pushed, merges) = a.ahead()
+    if direct {
+        // A rebase can stop on a conflict and go on.
+        let argv: Vec<str> = ["git", "-c", "core.editor=true", "rebase", "--autostash", "--update-refs"]
+        if merges { argv.push("--rebase-merges") }
+        argv.push(s.on.clone())
+        steps.push(act(.Rebase, argv))
+        if a.restack_step(true) is .Some(above) { steps.push(above) }
+    } else {
+        let .Some(all) = a.replay_step(.Restack, .Most, s.on, hotfoot.lineage.along(links, under, s.on)) else { return }
+        steps.push(all)
+    }
+    let note = if pushed > 0 { " ($pushed commits here are pushed)" } else { "" }
+    let warning = if direct && a.repo.conflicts.len() > 0 { " It will stop on conflicts." } else { "" }
+    a.ask("${if steps[0].task == .Fetch { "Fetch" } else { "Take" }} ${s.on} and restack ${if open.len() == 1 { "this branch" } else { "all ${open.len()} branches" }} on it$note?$warning", steps, "Restacked")
+}
+
+/// Offers the rebase in which the conflict can be resolved that a restack has just met. `said` is
+/// what the restack said about it. The branch is still on the commit that it was on before.
+pub fn App.offer_resolve(mut a: App, said: str) -> bool needs { std.sys.Process } {
+    if a.repo.operation != .None || !said.contains(" needs a restack: ") || !said.contains(" conflicts in ") { return false }
+    let links = a.links.clone()
+    let .Some(i) = hotfoot.lineage.find(links, said.split(" needs a restack: ")[0]) else { return false }
+    if links[i].fork.len() == 0 { return false }
+    let onto = if links[i].below.len() > 0 { "refs/heads/${links[i].below}" } else if a.repo.stack is .Some(s) { s.on.clone() } else { return false }
+    let argv: Vec<str> = ["git", "-c", "core.editor=true", "rebase", "--autostash", "--update-refs", "--onto", onto, links[i].fork.clone()]
+    let how = "Resolve that in a rebase?"
+    let last = a.repo.branch.clone()
+    if !hotfoot.lineage.down(links, a.repo.branch).contains(links[i].branch) {
+        // The rebase checks out the branch that it is for, which isn't the place for other changes.
+        if a.repo.files.len() > 0 || a.elsewhere([links[i].branch.clone()]) is .Some(_) { return false }
+        let top = links[i].branch.clone()
+        loop {
+            let next = hotfoot.lineage.on_top(links, top)
+            if next.len() != 1 || links[next[0]].stale || a.elsewhere([links[next[0]].branch.clone()]) is .Some(_) { break }
+            top = links[next[0]].branch.clone()
+        }
+        argv.push(top.clone())
+        last = top.clone()
+        how = "Switch to $top and resolve that?"
+    }
+    // Those that the restack did move are where they belong.
+    let waiting: Vec<hotfoot.lineage.Link> = []
+    for l in links { if a.repo.family.links.find_index({ n => n.branch == l.branch && n.tip == l.tip }) is .Some(_) { waiting.push(l.clone()) } }
+    let words = hotfoot.lineage.around(waiting, hotfoot.lineage.down(links, last), false)
+    words.append_move(a.copies(hotfoot.lineage.down(links, last), words))
+    let .Some(rest) = a.replay_step(.Restack, .Most, "HEAD", words) else { return false }
+    a.ask("${a.done}, but $said. $how", [act(.Rebase, argv), rest], "Restacked")
+    true
+}
+
+/// Pushes every branch of the stack that the remote doesn't have as it is here.
+pub fn App.ask_push_stack(mut a: App, s: hotfoot.stack.Stack) needs { std.sys.Process } {
+    if a.repo.operation != .None { a.complain("Finish the ${a.repo.operation} first: press m"); return }
+    let remotes: Vec<str> = []
+    let leases: Vec<Vec<str>> = []
+    let specs: Vec<Vec<str>> = []
+    let names: Vec<str> = []
+    let forced: Vec<str> = []
+    let losses: Vec<str> = []
+    let follows: Vec<Step> = []
+    for b in s.open() {
+        let tip = a.read(["rev-parse", "--verify", "--quiet", "refs/heads/$b"])
+        let t = a.target_of(b)
+        if tip.len() == 0 || t.remote.len() == 0 { continue }
+        let to = "${t.remote}/${t.branch}"
+        let there = a.read(["rev-parse", "--verify", "--quiet", "refs/remotes/$to"])
+        if there == tip { continue }
+        let k = remotes.find_index({ r => r == t.remote }) ?? remotes.len()
+        if k == remotes.len() { remotes.push(t.remote.clone()); leases.push([]); specs.push([]) }
+        if there.len() > 0 && hotfoot.repo.attempt(a.repo.root, ["merge-base", "--is-ancestor", "$there", "$tip"]) is .Some(_) {
+            leases[k].push("--force-with-lease=refs/heads/${t.branch}:$there")
+            forced.push(b.clone())
+            let lost = a.lost(tip, there)
+            if lost.len() > 0 { losses.push("${named(lost[0])}${if lost.len() > 1 { " and ${lost.len() - 1} more" } else { "" }} would be gone from $to.") }
+        }
+        if !t.tracked { follows.push(act(.Push, ["git", "branch", "--quiet", "--set-upstream-to=$to", b.clone()])) }
+        // The commit that the question is about, wherever the branch is when that is answered.
+        specs[k].push("$tip:refs/heads/${t.branch}")
+        names.push(b.clone())
+    }
+    if names.len() == 0 { a.say("Every branch of this stack is pushed"); return }
+    let steps: Vec<Step> = []
+    for k in 0..remotes.len() {
+        let argv: Vec<str> = ["git", "push", "--atomic"]
+        argv.append_move(leases[k].clone())
+        argv.push(remotes[k].clone())
+        argv.append_move(specs[k].clone())
+        steps.push(act(.Push, argv))
+    }
+    steps.append_move(follows)
+    let how = if forced.len() == 0 { "" } else if forced.len() == names.len() { " by force" } else { ", ${joined(forced)} by force" }
+    let text = if losses.len() > 0 { "OVERWRITE what others pushed, with ${joined(names)}? ${std.text.join(losses, " ")}" } else { "Push ${joined(names)}$how?${if forced.len() > 0 { " Only older versions of these commits go." } else { "" }}" }
+    a.ask(text, steps, "Pushed the stack")
+}
+
+/// Makes a branch at the top of the stack.
+pub fn App.grow_stack(mut a: App, name: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if name.starts_with("-") || hotfoot.repo.attempt(a.repo.root, ["check-ref-format", "--branch", "$name"]) is .Some(_) { a.complain("$name isn't a valid branch name"); return .None }
+    let top = a.repo.branch.clone()
+    if a.repo.stack is .Some(s) && s.branches.len() > 0 { top = s.branches[s.branches.len() - 1].branch.clone() }
+    a.begin([act(.Checkout, ["git", "switch", "--create", "$name", "--no-track", top])], "On $name")
+}
+
+/// Opens the pull requests of the stack and links them, which `gh stack` does.
+pub fn App.link_stack(mut a: App, s: hotfoot.stack.Stack) -> Effect needs { std.sys.Process } {
+    if a.off_github { a.complain("None of the remotes here is on GitHub"); return .None }
+    let open = s.open()
+    for b in open {
+        let t = a.target_of(b)
+        if a.read(["rev-parse", "--verify", "--quiet", "refs/remotes/${t.remote}/${t.branch}"]) != a.read(["rev-parse", "--verify", "--quiet", "refs/heads/$b"]) {
+            a.complain("$b isn't pushed as it is here: press s, then p")
+            return .None
+        }
+    }
+    let there = if (try std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, ["gh", "stack", "--version"]))) is .Ok(out) { out.status is .Code { code } && code == 0 } else { false }
+    if !there { a.complain("o opens one for this branch. For all at once: gh extension install github/gh-stack"); return .None }
+    if s.known { return .Shell { label: "gh stack submit", argv: ["gh", "stack", "submit"] } }
+    let words: Vec<str> = []
+    for b in open { words.push(hotfoot.todo.quote(b)) }
+    // gh ends up on the top branch.
+    let script = "gh stack init --base ${hotfoot.todo.quote(s.trunk.branch)} ${std.text.join(words, " ")} && git switch --quiet ${hotfoot.todo.quote(a.repo.branch)} && exec gh stack submit"
+    .Shell { label: "gh stack submit", argv: ["sh", "-c", script] }
+}
