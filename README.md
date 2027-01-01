@@ -39,7 +39,7 @@ Then run `hotfoot` in a repository, and press <kbd>?</kbd> to see the keys.
 
 ## Use it in Rex
 
-You need Rex Server 1.1.0-preview.4 or newer.
+> [!IMPORTANT] You need Rex Server 1.1.0-preview.4 or newer. This is a preview release of Rex, and the plugin protocol is not public yet, so a Rex update may break hotfoot at any point.
 
 1. Copy the contents of [`rex/init.lua`](rex/init.lua) into `~/.config/rex/init.lua`. Homebrew installs a copy at `$(brew --prefix)/share/hotfoot/rex/init.lua`.
 2. Run `rex config reload`.
@@ -47,13 +47,11 @@ You need Rex Server 1.1.0-preview.4 or newer.
 
 If Rex can't find `hotfoot`, which is likely if you installed it with mise, set `HOTFOOT` in that file to its full path.
 
-hotfoot's actions are also in Rex's command palette, and you can bind keys to them by name, such as `dev.roe.hotfoot.push`.
-
-Rex hasn't published its plugin protocol yet, so a Rex update may break this. Running `hotfoot` in a terminal doesn't depend on it.
+hotfoot's actions also show up in Rex's command palette, and you can bind keys to them by name, such as `dev.roe.hotfoot.push`.
 
 ## Keys
 
-These are enough to get going. <kbd>?</kbd> shows the rest, and the bottom line shows what you can do with the selected row.
+Here's an incomplete list of keyboard shortcuts. There are also context-sensitive hints in the UI, or you can press <kbd>?</kbd> to see the rest.
 
 | Key | |
 | --- | --- |
