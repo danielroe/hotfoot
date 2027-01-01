@@ -187,7 +187,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/dist/${stage}.tar.gz" -C "$RUNNER_TEMP/dist" "$stage"
           rm -rf "$RUNNER_TEMP/dist/${stage}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hotfoot-${{ matrix.name }}
           path: ${{ runner.temp }}/dist/hotfoot-*.tar.gz
@@ -200,7 +200,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: hotfoot-*
           path: dist
@@ -232,7 +232,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: hotfoot-*
           path: ${{ runner.temp }}/dist
