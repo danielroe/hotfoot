@@ -209,13 +209,14 @@ jobs:
       - name: Generate checksums and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.verify.outputs.tag }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           (cd dist && sha256sum hotfoot-*.tar.gz | sort -k2 > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-          flags=(--title "$TAG" --generate-notes)
+          flags=(--repo "$REPO" --verify-tag --title "$TAG" --generate-notes)
           if [ "$PRERELEASE" = "true" ]; then
             flags+=(--prerelease)
           fi
