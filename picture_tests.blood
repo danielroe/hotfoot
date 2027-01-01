@@ -1,0 +1,159 @@
+namespace hotfoot.picture_tests
+
+priv fn png(w: u32, h: u32, shade: u8) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..w.to_u64() * h.to_u64() { for v in [shade, 0u8, 0, 255] { pixels.push(v) } }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+priv const CELL: hotfoot.picture.Cell = hotfoot.picture.Cell { w: 10, h: 20 }
+
+priv fn read(bytes: [u8]) -> Option<hotfoot.picture.Picture> { hotfoot.picture.pair(b"", bytes).new }
+
+test "an image keeps its shape and fits the room it has" {
+    let .Some(wide) = read(png(400, 100, 1)?) else { assert false; return }
+    let .Some(p) = hotfoot.picture.place(wide, 2, 5, 40, 0, 14, CELL) else { assert false; return }
+    assert p.cols == 40 && p.rows == 5
+    assert p.top == 0 && p.height == 100
+    let .Some(tall) = read(png(100, 400, 1)?) else { assert false; return }
+    let .Some(q) = hotfoot.picture.place(tall, 2, 5, 40, 0, 14, CELL) else { assert false; return }
+    assert q.rows == 14 && q.cols == 7
+}
+
+test "a small icon grows, but not beyond four times its size" {
+    let .Some(icon) = read(png(16, 16, 1)?) else { assert false; return }
+    let .Some(p) = hotfoot.picture.place(icon, 0, 0, 40, 0, 14, CELL) else { assert false; return }
+    assert p.cols == 7 && p.rows == 4
+}
+
+test "an image that is partly scrolled away shows the part that is left" {
+    let .Some(tall) = read(png(100, 280, 1)?) else { assert false; return }
+    let .Some(p) = hotfoot.picture.place(tall, 0, 0, 40, 7, 14, CELL) else { assert false; return }
+    assert p.rows == 7 && p.top == 140 && p.height == 140
+    let .Some(wide) = read(png(400, 100, 1)?) else { assert false; return }
+    assert hotfoot.picture.place(wide, 0, 0, 40, 6, 14, CELL) is .None
+}
+
+test "the caption says what changed" {
+    let same = hotfoot.picture.pair(png(10, 10, 1)?, png(10, 10, 2)?)
+    assert same.caption.contains("10\u{d7}10") && same.caption.contains("100.0% of pixels differ")
+    assert hotfoot.picture.pair([], png(10, 10, 2)?).caption.starts_with("(added)")
+    assert hotfoot.picture.pair(png(10, 10, 2)?, []).caption.ends_with("(deleted)")
+    assert hotfoot.picture.pair(b"not an image", []).caption.starts_with("(can't be shown)")
+    assert hotfoot.picture.weight(999) == "999 B" && hotfoot.picture.weight(3140) == "3.1 kB" && hotfoot.picture.weight(2_500_000) == "2.5 MB"
+}
+
+test "each image is sent once, and old places are cleared before new ones are drawn" {
+    let pair = hotfoot.picture.pair(png(10, 10, 1)?, png(10, 10, 2)?)
+    let .Some(old) = pair.old.clone() else { assert false; return }
+    let pairs: Vec<hotfoot.picture.Pair> = [pair]
+    let .Some(at) = hotfoot.picture.place(old, 3, 4, 40, 0, 14, CELL) else { assert false; return }
+    let stage = hotfoot.picture.Stage {}
+    let out = std.bytes.Bytes.new()
+    stage.show([at], pairs, mut out)
+    let first = std.text.from_utf8_lossy(out.view_of())
+    assert first.contains("\x1b_Ga=t,f=100,i=${old.id},q=2,m=0;") && first.contains("\x1b[5;4H\x1b_Ga=p,i=${old.id}")
+    out.clear()
+    stage.show([at], pairs, mut out)
+    assert out.len() == 0
+    let moved = at
+    moved.y = 9
+    stage.show([moved], pairs, mut out)
+    let second = std.text.from_utf8_lossy(out.view_of())
+    assert !second.contains("a=t") && second.contains("a=d,d=a") && second.contains("\x1b[10;4H")
+    out.clear()
+    stage.show([], pairs, mut out)
+    assert std.text.from_utf8_lossy(out.view_of()).contains("a=d,d=a")
+}
+
+test "a changed image shows both versions in the diff, and makes way for a menu" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.Fs.write("$work/logo.png", png(30, 20, 1)?)?
+        hotfoot.history_tests.commit(work, "note.txt", "n\n", "logo")?
+        std.sys.Fs.write("$work/logo.png", png(60, 40, 9)?)?
+        a.refresh()
+        a.select(0)
+        a.catch_up()
+        assert a.pictures.len() == 1
+        let (old, new) = (a.pictures[0].old.clone(), a.pictures[0].new.clone())
+        assert old is .Some(p) && p.file_w == 30
+        assert new is .Some(p) && p.file_w == 60
+        a.graphics = true
+        let grid = terminal.new_grid(100, 30)
+        hotfoot.view.paint_pane(mut grid, mut a, .Diff, true)
+        assert a.placed.len() == 2 && a.placed[0].x == 2 && a.placed[1].x == 50
+        hotfoot.history_tests.press(mut a, "P")?
+        hotfoot.view.paint_pane(mut grid, mut a, .Diff, true)
+        assert a.placed.len() == 0
+        let _ = a.key(.Changes, terminal.KEY_ESCAPE, 0)
+
+        hotfoot.history_tests.select(mut a, "logo")
+        a.show_selected()
+        assert a.pictures.len() == 1 && a.pictures[0].old is .None
+        a.diff_cursor = a.diff.rows.find_index({ r => r.text == "n" }) ?? 0
+        assert a.has_change(a.picked())
+    }
+}
+
+test "an image that changes again on disk is shown again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.Fs.write("$work/logo.png", png(20, 20, 1)?)?
+        hotfoot.history_tests.commit(work, "note.txt", "n\n", "logo")?
+        std.sys.Fs.write("$work/logo.png", png(30, 20, 2)?)?
+        hotfoot.history_tests.poll_once(mut a)?
+        a.select(0)
+        a.catch_up()
+        std.sys.Fs.write("$work/logo.png", png(40, 20, 3)?)?
+        hotfoot.history_tests.poll_once(mut a)?
+        assert a.pictures.len() == 1
+        let new = a.pictures[0].new.clone()
+        assert new is .Some(p) && p.file_w == 40
+    }
+}
+
+const LOGO: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"12\" viewBox=\"0 0 24 12\"><rect width=\"24\" height=\"12\" fill=\"#f00\"/></svg>\n"
+
+test "an SVG is drawn, larger than it is so that it stays sharp" {
+    let bytes = std.bytes.of_str(LOGO)
+    let .Some(p) = read(bytes) else { assert false; return }
+    assert p.file_w == 24 && p.file_h == 12
+    assert p.w > 24 && p.w == p.h * 2
+    assert read(std.bytes.of_str("<p>not one</p>")) is .None
+    assert read(std.bytes.of_str("<svg")) is .None
+}
+
+test "an SVG shows its picture above a text diff that can still be staged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("$work/logo.svg", LOGO)?
+        hotfoot.history_tests.commit(work, "note.txt", "n\n", "logo")?
+        std.sys.write_text("$work/logo.svg", LOGO.replace("#f00", "#00f"))?
+        a.refresh()
+        a.select(0)
+        a.catch_up()
+        assert a.pictures.len() == 1
+        assert a.pictures[0].caption.contains("24\u{d7}12") && a.pictures[0].caption.contains("100.0% of pixels differ")
+        assert a.diff.rows[a.diff_cursor].kind == .Del
+        let e = a.key(.Diff, ' ', 0)
+        assert e is .None && !a.failed
+        assert hotfoot.history_tests.git(work, ["show", ":logo.svg"]).contains("#00f")
+    }
+}
+
+test "a wide image takes no more rows than it needs" {
+    let pair = hotfoot.picture.pair([], png(400, 50, 1)?)
+    assert pair.rows_in(40, CELL) == 3
+    let tall = hotfoot.picture.pair(png(400, 50, 1)?, png(50, 400, 1)?)
+    assert tall.rows_in(40, CELL) == hotfoot.picture.ROWS
+}

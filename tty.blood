@@ -1,0 +1,147 @@
+/// Runs hotfoot in the terminal it was started in, with both panes on one screen.
+namespace hotfoot.tty
+
+/// How long keys have to rest before the repository is looked at.
+const REST_NS: u64 = 400_000_000
+
+pub fn run(cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    let a = hotfoot.app.App.new(cwd)
+    a.wanted = hotfoot.editor.wanted()
+    a.refresh()
+    if !a.found {
+        std.sys.Stdio.eprintln("hotfoot: $cwd is not in a git repository")
+        return 1
+    }
+    let jobs: Vec<hotfoot.jobs.Job> = Vec.new_linear()
+    defer hotfoot.jobs.abandon(move jobs)
+    let watcher = hotfoot.watcher.open()
+    defer hotfoot.watcher.Watcher.close(move watcher)
+    let focus = hotfoot.app.Pane.Changes
+    loop {
+        watcher.watch_repo(a.repo)
+        match session(mut a, mut jobs, mut watcher, mut focus) {
+            .Quit => return 0,
+            .Lost => return 1,
+            .Shell(argv) => { shell(mut a, argv); a.refresh() }
+            .Go(path) => {
+                hotfoot.jobs.abandon(move jobs)
+                jobs = Vec.new_linear()
+                a = hotfoot.app.App.new(path)
+                a.wanted = hotfoot.editor.wanted()
+                a.refresh()
+            }
+        }
+    }
+}
+
+enum Ended { Quit, Lost, Shell(Vec<str>), Go(str) }
+
+/// Holds the terminal until hotfoot closes or another program needs it.
+priv fn session(mut a: hotfoot.app.App, mut jobs: Vec<hotfoot.jobs.Job>, mut watcher: hotfoot.watcher.Watcher, mut focus: hotfoot.app.Pane) -> Ended
+    needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys }
+{
+    let host = terminal.Host.open()
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return .Lost }
+    let size = host.size()
+    let caps = terminal.caps_from_env()
+    a.color_depth = caps.color
+    let ui_theme = if a.palette().kind == .Light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let screen = terminal.Screen.from_caps(caps, ui_theme, size.ws_col, size.ws_row)
+    let stage = hotfoot.picture.Stage {}
+    let images = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0; 4096]
+    let polled = host.now()
+    let typed: u64 = 0
+    let drawn: u64 = 0
+    let drawn_focus = focus
+    let drawn_cols: u16 = 0
+    let drawn_rows: u16 = 0
+    look_up(mut a, mut jobs)
+    loop {
+        let now_size = host.size()
+        if now_size.ws_xpixel > 0 && now_size.ws_col > 0 && now_size.ws_ypixel > 0 && now_size.ws_row > 0 {
+            let next_cell = hotfoot.picture.Cell { w: (now_size.ws_xpixel / now_size.ws_col).to_u32(), h: (now_size.ws_ypixel / now_size.ws_row).to_u32() }
+            if next_cell != a.cell { a.cell = next_cell; a.rev += 1 }
+        }
+        let moving = a.tick(std.sys.Clock.now())
+        let report = a.report()
+        if report.len() > 0 && !host.write(std.bytes.of_str(report)) { return .Lost }
+        a.graphics = screen.caps.kind is .Ghostty | .Libghostty | .Kitty | .WezTerm
+        if drawn != a.rev || drawn_focus != focus || drawn_cols != screen.cols || drawn_rows != screen.rows {
+            hotfoot.view.paint_both(mut screen.grid, mut a, focus)
+            let n = screen.present(a.rev)
+            if !host.show(mut screen, n) { return .Lost }
+            images.clear()
+            stage.show(a.placed, a.pictures, mut images)
+            if images.len() > 0 && !host.write(images.view_of()) { return .Lost }
+            drawn = a.rev
+            drawn_focus = focus
+            drawn_cols = screen.cols
+            drawn_rows = screen.rows
+        }
+
+        let now = host.now()
+        let poll_every = watcher.patience()
+        let due = if hotfoot.jobs.patience(jobs) is .Some(ns) { now + ns } else { std.num.max<u64>(polled + poll_every, typed + REST_NS) }
+        if watcher.active() { due = std.num.min<u64>(due, now + hotfoot.watcher.TICK_NS) }
+        if moving { due = std.num.min<u64>(due, now + hotfoot.app.FRAME_NS) }
+        let wait = screen.wait_deadline(due)
+        host.sync_input_deadline(screen.esc_due)
+        let got = host.read(wait, mut buf)
+        if got < 0 { return .Lost }
+        screen.keys_from_host(host)
+        loop {
+            let ev = screen.read_event(buf[0..got.to_u64()])
+            if ev is .None { break }
+            if ev is .Resize { .. } { a.rev += 1 }
+            if ev is .Focus { gained } { a.set_away(!gained) }
+            let layout = hotfoot.events.Layout.Both(hotfoot.view.split_at(screen.cols.to_u64()))
+            match hotfoot.events.dispatch(mut a, focus, layout, ev, screen.rx.view_of()) {
+                .None => (),
+                .Quit => return .Quit,
+                .Focus(p) => { focus = p; a.rev += 1 }
+                .Open { path, line } => return .Shell(hotfoot.editor.open(a.editor(), path, line)),
+                .Shell { argv, .. } => return .Shell(argv.clone()),
+                .Go(path) => return .Go(path.clone()),
+                .Run { task, argv } => start(mut a, mut jobs, task, argv),
+            }
+        }
+        for f in hotfoot.jobs.take_finished(mut jobs) { settle(mut a, mut jobs, f) }
+        if got > 0 { typed = host.now() }
+        if hotfoot.watcher.matches_repo(watcher.drain(), a.repo) { a.stirred = true }
+        let since = std.u64.saturating_sub(host.now(), polled)
+        if host.now() >= typed + REST_NS && (since >= poll_every || (a.stirred && since >= hotfoot.watcher.GAP_NS)) {
+            polled = host.now()
+            a.stirred = false
+            a.poll_due = true
+        }
+        look_up(mut a, mut jobs)
+    }
+}
+
+/// Starts the background tasks that `a` wants and that aren't running.
+priv fn look_up(mut a: hotfoot.app.App, mut jobs: Vec<hotfoot.jobs.Job>) needs { std.sys.Host } {
+    if a.moved_on() { hotfoot.jobs.drop_slow(mut jobs, 0) }
+    for task in hotfoot.jobs.BACKGROUND {
+        if hotfoot.jobs.has(jobs, 0, task) { continue }
+        if a.wants(task) is .Run { task, argv } { start(mut a, mut jobs, task, argv) }
+    }
+}
+
+priv fn start(mut a: hotfoot.app.App, mut jobs: Vec<hotfoot.jobs.Job>, task: hotfoot.app.Task, argv: Vec<str>) needs { std.sys.Host } {
+    if hotfoot.jobs.start(mut jobs, 0, task, hotfoot.repo.program(a.repo.root, argv)) is .Some(f) { settle(mut a, mut jobs, f) }
+}
+
+/// Hands over a finished job and starts what comes after it.
+priv fn settle(mut a: hotfoot.app.App, mut jobs: Vec<hotfoot.jobs.Job>, f: hotfoot.jobs.Finished) needs { std.sys.Host } {
+    if a.finished(f.task, f.ok, f.stdout, f.stderr) is .Run { task, argv } { start(mut a, mut jobs, task, argv) }
+}
+
+priv fn shell(mut a: hotfoot.app.App, argv: Vec<str>) needs { std.sys.Process } {
+    if argv.len() == 0 { return }
+    let cmd = hotfoot.repo.program(a.repo.root, argv)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if (try std.sys.Process.run_status(cmd)) is .Err(e) { a.complain("Could not run ${argv[0]}: ${e.kind}") }
+}

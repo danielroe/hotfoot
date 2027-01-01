@@ -1,0 +1,657 @@
+/// Drives an `App` with keys against real repositories in temporary directories.
+namespace hotfoot.app_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let all: Vec<str> = ["-c", "user.name=T", "-c", "user.email=t@t.dev", "-c", "commit.gpgsign=false"]
+    for a in args { all.push(a.clone()) }
+    hotfoot.repo.stdout_of(dir, all).trim_end().clone()
+}
+
+/// A repository with one commit that holds `a.txt`: the lines one, two, three.
+priv fn start(dir: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = git(dir, ["init", "-q", "-b", "main"])
+    hotfoot.history_tests.settle(dir)
+    std.sys.write_text("$dir/a.txt", "one\ntwo\nthree\n")?
+    let _ = git(dir, ["add", "-A"])
+    let _ = git(dir, ["commit", "-q", "-m", "first"])
+    hotfoot.app.App.new(dir)
+}
+
+priv fn press(mut a: hotfoot.app.App, pane: hotfoot.app.Pane, keys: str) needs { std.sys.Host } {
+    for i in 0..keys.len() { let _ = a.key(pane, keys.byte(i).to_u32(), 0) }
+}
+
+priv fn row_of(a: hotfoot.app.App, text: str) -> u64 {
+    a.diff.rows.find_index({ r => r.text == text }) ?? 9999
+}
+
+test "space stages and unstages a file whose name looks like a pattern" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/[ab].txt", "new\n")?
+        std.sys.write_text("${t.path()}/a.txt", "changed\n")?
+        a.refresh()
+        a.cursor = a.entries.find_index({ e => e is .File(i) && a.repo.files[i].path == "[ab].txt" }) ?? 9
+        press(mut a, .Changes, " ")
+        assert git(t.path(), ["status", "--short"]) == "A  [ab].txt\n M a.txt"
+        a.cursor = a.entries.find_index({ e => e is .File(i) && a.repo.files[i].path == "[ab].txt" }) ?? 9
+        press(mut a, .Changes, " ")
+        assert git(t.path(), ["status", "--short"]) == " M a.txt\n?? [ab].txt"
+    }
+}
+
+test "space on a hunk stages that hunk alone, and unstages it again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let long = std.text.repeat("same\n", 20)
+        std.sys.write_text("${t.path()}/a.txt", "top\n${long}end\n")?
+        let _ = git(t.path(), ["commit", "-qam", "long"])
+        std.sys.write_text("${t.path()}/a.txt", "TOP\n${long}END\n")?
+        a.refresh()
+        assert a.diff.hunks.len() == 2
+        a.diff_cursor = row_of(a, "END")
+        press(mut a, .Diff, " ")
+        let staged = git(t.path(), ["diff", "--cached"])
+        assert staged.contains("+END") && !staged.contains("+TOP")
+
+        a.cursor = a.entries.find_index({ e => e is .File(i) && a.repo.files[i].area == .Staged }) ?? 9
+        a.show_selected()
+        a.diff_cursor = row_of(a, "END")
+        press(mut a, .Diff, " ")
+        assert git(t.path(), ["diff", "--cached"]) == ""
+        assert git(t.path(), ["diff"]).contains("+END")
+    }
+}
+
+test "i replaces the line in the file, also from the line it replaced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "one\n2\nthree\n")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "two")
+        press(mut a, .Diff, "i")
+        let _ = a.key(.Diff, terminal.KEY_BACKSPACE, 0)
+        press(mut a, .Diff, "II")
+        let _ = a.key(.Diff, terminal.KEY_ENTER, 0)
+        assert std.sys.Fs.read_text("${t.path()}/a.txt")? == "one\nII\nthree\n"
+    }
+}
+
+test "an edit writes nothing when the file has changed since it was shown" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "one\n2\nthree\n")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "2")
+        press(mut a, .Diff, "ix")
+        std.sys.write_text("${t.path()}/a.txt", "zero\none\n2\nthree\n")?
+        let _ = a.key(.Diff, terminal.KEY_ENTER, 0)
+        assert a.failed
+        assert std.sys.Fs.read_text("${t.path()}/a.txt")? == "zero\none\n2\nthree\n"
+    }
+}
+
+test "discarding asks first and leaves other files alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/new.txt", "x\n")?
+        std.sys.write_text("${t.path()}/other.txt", "x\n")?
+        a.refresh()
+        press(mut a, .Changes, "dn")
+        assert std.sys.Fs.exists("${t.path()}/new.txt")?
+        press(mut a, .Changes, "dy")
+        assert !std.sys.Fs.exists("${t.path()}/new.txt")?
+        assert std.sys.Fs.exists("${t.path()}/other.txt")?
+    }
+}
+
+test "signing starts at the parent of the oldest unsigned commit on the branch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = git(t.path(), ["update-ref", "refs/remotes/origin/main", "HEAD"])
+        let base = git(t.path(), ["rev-parse", "HEAD"])
+        let _ = git(t.path(), ["commit", "-q", "--allow-empty", "-m", "second"])
+        let oldest = git(t.path(), ["rev-parse", "HEAD"])
+        let _ = git(t.path(), ["commit", "-q", "--allow-empty", "-m", "third"])
+        a.refresh()
+        assert a.repo.base == "origin/main"
+        let .Run { task, argv } = a.key(.Changes, 'S', 0) else { assert false; return }
+        assert task == .Sign
+        assert argv[argv.len() - 1] == "$oldest^"
+        assert git(t.path(), ["rev-parse", "$oldest^"]) == base
+    }
+}
+
+test "signing refuses to flatten a merge" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = git(t.path(), ["update-ref", "refs/remotes/origin/main", "HEAD"])
+        let _ = git(t.path(), ["switch", "-q", "-c", "side"])
+        let _ = git(t.path(), ["commit", "-q", "--allow-empty", "-m", "side"])
+        let _ = git(t.path(), ["switch", "-q", "main"])
+        let _ = git(t.path(), ["commit", "-q", "--allow-empty", "-m", "main"])
+        let _ = git(t.path(), ["merge", "-q", "--no-ff", "-m", "merge", "side"])
+        a.refresh()
+        press(mut a, .Changes, "S")
+        assert a.failed && a.mode is .Browse
+    }
+}
+
+test "the header knows about conflicts with the base before anyone merges" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "one\nmain\nthree\n")?
+        let _ = git(t.path(), ["commit", "-qam", "on main"])
+        let _ = git(t.path(), ["update-ref", "refs/remotes/origin/main", "HEAD"])
+        let _ = git(t.path(), ["switch", "-q", "-c", "feat", "HEAD~1"])
+        std.sys.write_text("${t.path()}/a.txt", "one\nfeat\nthree\n")?
+        let _ = git(t.path(), ["commit", "-qam", "on feat"])
+        a.refresh()
+        assert a.repo.behind_base == 1
+        assert !a.repo.conflicts_known
+        let .Run { task, argv } = a.wants(.MergeTree) else { assert false; return }
+        let out = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, argv))?
+        assert out.status is .Code { code } && code == 1
+        let _ = a.finished(task, false, out.stdout, out.stderr)
+        assert a.repo.conflicts_known && a.repo.conflicts.len() == 1 && a.repo.conflicts[0] == "a.txt"
+        assert a.wants(.MergeTree) is .None
+
+        a.invalidate_conflicts()
+        let .Run { task: failed_task, argv: failed_argv } = a.wants(.MergeTree) else { assert false; return }
+        let base = git(t.path(), ["rev-parse", "origin/main"])
+        let _ = git(t.path(), ["update-ref", "-d", "refs/remotes/origin/main"])
+        let failed_out = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, failed_argv))?
+        assert failed_out.status is .Code { code } && code != 0 && failed_out.stdout.len() == 0
+        let _ = a.finished(failed_task, false, failed_out.stdout, failed_out.stderr)
+        let _ = git(t.path(), ["update-ref", "refs/remotes/origin/main", base])
+        assert !a.repo.conflicts_known
+        assert a.wants(.MergeTree) is .Run { .. }
+
+        std.sys.Fs.make_dir_all("${t.path()}/sub")?
+        let .Some(below) = hotfoot.repo.load("${t.path()}/sub") else { assert false; return }
+        assert below.conflicts.len() == 1 && below.conflicts[0] == "a.txt"
+    }
+}
+
+test "background poll refreshes status changes and queues a diff reload for edited files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        a.refresh()
+        assert a.wants(.Poll) is .None
+        std.sys.write_text("${t.path()}/a.txt", "ONE\ntwo\nthree\n")?
+        a.poll_due = true
+        let .Run { task, argv } = a.wants(.Poll) else { assert false; return }
+        let out = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, argv))?
+        let _ = a.finished(task, true, out.stdout, out.stderr)
+        assert a.repo.files.len() == 1
+        a.select(0)
+        a.catch_up()
+        assert a.diff_text.contains("+ONE")
+
+        std.sys.write_text("${t.path()}/a.txt", "ONE\nTWO\nthree\n")?
+        a.poll_due = true
+        let .Run { task: task2, argv: argv2 } = a.wants(.Poll) else { assert false; return }
+        let out2 = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, argv2))?
+        let _ = a.finished(task2, true, out2.stdout, out2.stderr)
+        let .Run { task: show_task, argv: show_argv } = a.wants(.Show) else { assert false; return }
+        let diff_out = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, show_argv))?
+        let _ = a.finished(show_task, true, diff_out.stdout, diff_out.stderr)
+        assert a.diff_text.contains("+TWO")
+    }
+}
+
+test "a replaced line keeps its Windows ending and the file its missing final newline" {
+    assert hotfoot.app.replace_line("a\r\nb\r\nc", 2, "b\r", "B", false) == .Some("a\r\nB\r\nc")
+    assert hotfoot.app.replace_line("a\nb", 2, "b", "c", true) == .Some("a\nb\nc")
+    assert hotfoot.app.replace_line("a\nb", 2, "x", "c", false) == .None
+    assert hotfoot.app.replace_line("a\nb", 9, "b", "c", false) == .None
+}
+
+test "unstaging a hunk of a renamed file keeps the rename" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let long = std.text.repeat("same\n", 20)
+        std.sys.write_text("${t.path()}/a.txt", "top\n${long}end\n")?
+        let _ = git(t.path(), ["commit", "-qam", "long"])
+        let _ = git(t.path(), ["mv", "a.txt", "b.txt"])
+        std.sys.write_text("${t.path()}/b.txt", "TOP\n${long}END\n")?
+        let _ = git(t.path(), ["add", "b.txt"])
+        a.refresh()
+        a.diff_cursor = row_of(a, "END")
+        press(mut a, .Diff, " ")
+        assert git(t.path(), ["status", "--short"]) == "RM a.txt -> b.txt"
+    }
+}
+
+test "without a remote every commit belongs to the branch and can be signed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        a.refresh()
+        let .Run { argv, .. } = a.key(.Changes, 'S', 0) else { assert false; return }
+        assert argv[argv.len() - 1] == "--root"
+    }
+}
+
+test "signing skips signed commits below the oldest unsigned one" {
+    let c: Vec<hotfoot.repo.Commit> = [
+        hotfoot.repo.Commit { hash: "c", ahead: true },
+        hotfoot.repo.Commit { hash: "b", ahead: true },
+        hotfoot.repo.Commit { hash: "a", ahead: true, signature: .Signed },
+        hotfoot.repo.Commit { hash: "0" },
+    ]
+    assert hotfoot.app.oldest_unsigned(c) == .Some(1)
+}
+
+test "a signature that fails leaves the branch as it was and keeps git's reason on screen" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = git(t.path(), ["config", "gpg.format", "openpgp"])
+        let _ = git(t.path(), ["config", "gpg.program", "false"])
+        let _ = git(t.path(), ["config", "user.name", "T"])
+        let _ = git(t.path(), ["config", "user.email", "t@t.dev"])
+        let _ = git(t.path(), ["commit", "-q", "--allow-empty", "-m", "second"])
+        std.sys.write_text("${t.path()}/a.txt", "work in progress\n")?
+        let head = git(t.path(), ["rev-parse", "HEAD"])
+        a.refresh()
+        let .Run { task, argv } = a.key(.Changes, 'S', 0) else { assert false; return }
+        let .Some(why) = hotfoot.repo.attempt(t.path(), argv[1..].to_vec()) else { assert false; return }
+        assert std.sys.Fs.exists("${t.path()}/.git/rebase-merge")?
+        let _ = a.finished(task, false, "", why)
+        hotfoot.history_tests.poll_once(mut a)?
+        assert !std.sys.Fs.exists("${t.path()}/.git/rebase-merge")?
+        assert git(t.path(), ["rev-parse", "HEAD"]) == head
+        assert git(t.path(), ["branch", "--show-current"]) == "main"
+        assert std.sys.Fs.read_text("${t.path()}/a.txt")? == "work in progress\n"
+        assert a.failed && a.diff.rows[0].kind == .Note && why.starts_with(a.diff.rows[0].text)
+    }
+}
+
+test "discarding a tracked file restores it and keeps what is staged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "staged\n")?
+        let _ = git(t.path(), ["add", "a.txt"])
+        std.sys.write_text("${t.path()}/a.txt", "not staged\n")?
+        a.refresh()
+        press(mut a, .Changes, "dy")
+        assert std.sys.Fs.read_text("${t.path()}/a.txt")? == "staged\n"
+    }
+}
+
+test "o adds a line below with the same indent" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "one\n    two\nthree\n")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "    two")
+        press(mut a, .Diff, "omore")
+        let _ = a.key(.Diff, terminal.KEY_ENTER, 0)
+        assert std.sys.Fs.read_text("${t.path()}/a.txt")? == "one\n    two\n    more\nthree\n"
+    }
+}
+
+test "the line being added is on screen when the cursor is on the last row" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", std.text.repeat("line\n", 30))?
+        a.refresh()
+        let grid = terminal.new_grid(60, 10)
+        hotfoot.view.paint_pane(mut grid, mut a, .Diff, true)
+        a.diff_cursor = a.diff_top + a.diff_height - 1
+        press(mut a, .Diff, "o")
+        hotfoot.view.paint_pane(mut grid, mut a, .Diff, true)
+        assert grid.cursor_visible
+    }
+}
+
+test "e opens the line below a removed one, or the last line before it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "one\nthree\n")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "two")
+        assert a.key(.Diff, 'e', 0) is .Open { path, line } && path == "a.txt" && line == 2
+        std.sys.write_text("${t.path()}/a.txt", "one\ntwo\n")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "three")
+        assert a.key(.Diff, 'e', 0) is .Open { line, .. } && line == 2
+    }
+}
+
+test "the text field moves by characters, cuts words and joins pasted lines" {
+    let f = hotfoot.input.Input.of("a\u{2192}b two")
+    let _ = f.key('w', terminal.MOD_CTRL)
+    assert f.text == "a\u{2192}b "
+    let _ = f.key(terminal.KEY_LEFT, 0)
+    let _ = f.key(terminal.KEY_LEFT, 0)
+    let _ = f.key(terminal.KEY_BACKSPACE, 0)
+    assert f.text == "ab "
+    f.insert("x\r\ny\nz")
+    assert f.text == "ax y zb "
+    let _ = f.key('u', terminal.MOD_CTRL)
+    assert f.text == "b " && f.at == 0
+    let _ = f.key('k', terminal.MOD_CTRL)
+    assert f.text == ""
+}
+
+test "a later hunk is staged at its own place in a file full of equal lines" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let same = std.text.repeat("same\n", 40)
+        std.sys.write_text("${t.path()}/a.txt", "top\n$same")?
+        let _ = git(t.path(), ["commit", "-qam", "long"])
+        let before = std.text.repeat("same\n", 20)
+        std.sys.write_text("${t.path()}/a.txt", "top\n${std.text.repeat("new\n", 10)}${before}HERE\n$before")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "HERE")
+        press(mut a, .Diff, " ")
+        assert git(t.path(), ["show", ":a.txt"]) == "top\n${before}HERE\n$before".trim_end()
+    }
+}
+
+priv fn staged(dir: str) -> str needs { std.sys.Process } { hotfoot.repo.stdout_of(dir, ["show", ":a.txt"]) }
+
+priv fn choose(mut a: hotfoot.app.App, area: hotfoot.repo.Area) -> bool needs { std.sys.Host } {
+    let at = a.entries.find_index({ e => e is .File(i) && a.repo.files[i].area == area })
+    let .Some(i) = at else { return false }
+    a.select(i)
+    true
+}
+
+test "changes close together are staged one at a time, and the cursor goes on to the next" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "ONE\ntwo\nTHREE\n")?
+        a.refresh()
+        assert a.diff.hunks.len() == 1
+        press(mut a, .Diff, " ")
+        assert staged(t.path()) == "ONE\ntwo\nthree\n"
+        assert a.diff.rows[a.diff_cursor].text == "three"
+        press(mut a, .Diff, " ")
+        assert staged(t.path()) == "ONE\ntwo\nTHREE\n"
+    }
+}
+
+test "v on either half of a replaced line takes both, in its place" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "ONE\nTWO\nTHREE\n")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "TWO")
+        press(mut a, .Diff, "v ")
+        assert staged(t.path()) == "one\nTWO\nthree\n"
+        assert a.mark is .None
+        assert choose(mut a, .Staged)
+        a.diff_cursor = row_of(a, "two")
+        press(mut a, .Diff, "v ")
+        assert staged(t.path()) == "one\ntwo\nthree\n"
+    }
+}
+
+test "x marks changes apart from each other, and space takes them all" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "one\na\ntwo\nb\nthree\nc\n")?
+        let _ = git(t.path(), ["commit", "-qam", "six"])
+        std.sys.write_text("${t.path()}/a.txt", "ONE\na\nTWO\nb\nTHREE\nc\n")?
+        a.refresh()
+        press(mut a, .Diff, "xnx")
+        a.diff_cursor = row_of(a, "ONE")
+        press(mut a, .Diff, "xx ")
+        assert staged(t.path()) == "ONE\na\ntwo\nb\nTHREE\nc\n"
+        assert a.marked.len() == 0
+    }
+}
+
+test "n and N go from change to change, also inside one hunk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "ONE\ntwo\nTHREE\n")?
+        a.refresh()
+        assert a.diff.rows[a.diff_cursor].text == "one"
+        press(mut a, .Diff, "n")
+        assert a.diff.rows[a.diff_cursor].text == "three"
+        press(mut a, .Diff, "N")
+        assert a.diff.rows[a.diff_cursor].text == "one"
+    }
+}
+
+test "part of a new file can be staged, and part of it unstaged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = git(t.path(), ["rm", "-q", "--cached", "a.txt"])
+        let _ = git(t.path(), ["commit", "-qm", "untrack"])
+        a.refresh()
+        a.diff_cursor = row_of(a, "one")
+        press(mut a, .Diff, "vj ")
+        assert staged(t.path()) == "one\ntwo\n"
+        assert choose(mut a, .Staged)
+        a.diff_cursor = row_of(a, "one")
+        press(mut a, .Diff, "v ")
+        assert staged(t.path()) == "two\n"
+        assert std.sys.Fs.read_text("${t.path()}/a.txt")? == "one\ntwo\nthree\n"
+    }
+}
+
+test "part of a deleted file can be staged without deleting it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.Fs.remove("${t.path()}/a.txt")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "two")
+        press(mut a, .Diff, "v ")
+        assert staged(t.path()) == "one\nthree\n"
+    }
+}
+
+test "lines at the end of a file without a newline are never joined" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        std.sys.write_text("${t.path()}/a.txt", "one\nend")?
+        let _ = git(t.path(), ["commit", "-qam", "no newline"])
+        std.sys.write_text("${t.path()}/a.txt", "one\nend\nmore\n")?
+        a.refresh()
+        a.diff_cursor = row_of(a, "more")
+        press(mut a, .Diff, "v ")
+        assert a.failed && staged(t.path()) == "one\nend"
+        press(mut a, .Diff, "v ")
+        assert staged(t.path()) == "one\nend\nmore\n"
+    }
+}
+
+priv fn messy(mut random: std.Tape, mut from: Vec<str>) -> str {
+    let out = ""
+    for line in from {
+        match random.pick(6) {
+            0 => (),
+            1 => out.push("changed ${random.pick(3)}\n"),
+            2 => { out.push(line); out.push("\nadded ${random.pick(3)}\n") }
+            _ => { out.push(line); out.push("\n") }
+        }
+    }
+    out
+}
+
+test "staging in random pieces ends at the file, and unstaging in random pieces goes back" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let lines: Vec<str> = []
+        for _ in 0..30u64 { lines.push("line ${random.pick(4)}") }
+        let old = "${std.text.join(lines, "\n")}\n"
+        std.sys.write_text("${t.path()}/a.txt", old)?
+        let _ = git(t.path(), ["commit", "-qam", "random"])
+        let new = "${messy(mut random, mut lines)}last\n"
+        std.sys.write_text("${t.path()}/a.txt", new)?
+        a.refresh()
+        for (area, want) in [(hotfoot.repo.Area.Unstaged, new.clone()), (.Staged, old.clone())] {
+            let turns: u64 = 0
+            while choose(mut a, area) {
+                turns += 1
+                assert turns < 200
+                a.diff_cursor = a.diff.near(random.pick(a.diff.rows.len()))
+                if random.pick(3) > 0 {
+                    press(mut a, .Diff, "v")
+                    for _ in 0..random.pick(5) { press(mut a, .Diff, "j") }
+                }
+                press(mut a, .Diff, " ")
+                assert !a.failed
+            }
+            assert staged(t.path()) == want
+        }
+    }
+}
+
+test "files and folders can be staged and unstaged before the first commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let _ = git(t.path(), ["init", "-q", "-b", "main"])
+        hotfoot.history_tests.settle(t.path())
+        let a = hotfoot.app.App.new(t.path())
+        a.refresh()
+        press(mut a, .Changes, "a")
+        assert !a.failed
+
+        std.sys.Fs.make_dir_all("${t.path()}/src")?
+        std.sys.write_text("${t.path()}/root.txt", "r\n")?
+        std.sys.write_text("${t.path()}/src/sub.txt", "s\n")?
+        a.refresh()
+
+        a.cursor = a.entries.find_index({ e => e is .File(i) && a.repo.files[i].path == "root.txt" }) ?? 99
+        press(mut a, .Changes, " ")
+        assert !a.failed && git(t.path(), ["status", "--short"]).contains("A  root.txt")
+        a.cursor = a.entries.find_index({ e => e is .File(i) && a.repo.files[i].area == .Staged && a.repo.files[i].path == "root.txt" }) ?? 99
+        press(mut a, .Changes, " ")
+        assert !a.failed && git(t.path(), ["status", "--short"]).contains("?? root.txt")
+
+        a.cursor = a.entries.find_index({ e => e is .Dir(_) }) ?? 99
+        press(mut a, .Changes, " ")
+        assert !a.failed && git(t.path(), ["status", "--short"]).contains("A  src/sub.txt")
+        a.cursor = a.entries.find_index({ e => e is .Dir(i) && a.dirs[i].area == .Staged }) ?? 99
+        press(mut a, .Changes, " ")
+        assert !a.failed && !git(t.path(), ["status", "--short"]).contains("A  src/sub.txt")
+
+        press(mut a, .Changes, "a")
+        assert !a.failed && git(t.path(), ["status", "--short"]).contains("A  root.txt")
+        press(mut a, .Changes, "a")
+        assert !a.failed && !git(t.path(), ["status", "--short"]).contains("A  ")
+    }
+}
+
+test "failed and partial signature checks leave unchecked commits retryable" {
+    provide { std.sys.Host } {
+        let a = hotfoot.app.App.new(".")
+        a.found = true
+        let first = std.text.repeat("a", 40)
+        let second = std.text.repeat("b", 40)
+        a.repo.commits = [
+            hotfoot.repo.Commit { hash: first.clone(), ahead: true, signature: .Signed },
+            hotfoot.repo.Commit { hash: second.clone(), ahead: true, signature: .Signed },
+        ]
+        let _ = a.finished(.Verify, false, "$first G\n", "interrupted")
+        assert a.repo.commits[0].signature == .Signed
+        assert a.repo.commits[1].signature == .Signed
+        assert a.wants(.Verify) is .Run { .. }
+        let _ = a.finished(.Verify, true, "$first G\n", "")
+        assert a.repo.commits[0].signature == .Good
+        assert a.repo.commits[1].signature == .Signed
+        assert a.wants(.Verify) is .Run { argv, .. } && argv.len() == 5 && argv[4] == second
+        let _ = a.finished(.Verify, true, "$second B\n", "")
+        assert a.repo.commits[1].signature == .Bad
+        assert a.wants(.Verify) is .None
+    }
+}
+
+test "poll refreshes the inline diff of a dirty submodule whose nested file changed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        let sub = "$work/sub"
+        std.sys.Fs.make_dir_all("$sub/dir")?
+        let _ = hotfoot.history_tests.git(sub, ["init", "-q", "-b", "main"])
+        hotfoot.history_tests.settle(sub)
+        hotfoot.history_tests.commit(sub, "dir/f.txt", "one\n", "initial")?
+        hotfoot.history_tests.commit(work, "note.txt", "note\n", "add gitlink")?
+        let _ = hotfoot.history_tests.git(work, ["config", "diff.submodule", "diff"])
+        std.sys.write_text("$sub/dir/f.txt", "two\n")?
+        a.refresh()
+        a.cursor = a.entries.find_index({ e => e is .File(i) && a.repo.files[i].path == "sub" }) ?? 999
+        a.show_again()
+        assert a.diff_text.contains("+two")
+        std.sys.write_text("$sub/dir/f.txt", "three\n")?
+        hotfoot.history_tests.poll_once(mut a)?
+        assert a.diff_text.contains("+three")
+    }
+}
+
+test "pending rewords in separate applications keep their own message files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        let b = hotfoot.app.App.new(work)
+        b.refresh()
+        let head = hotfoot.history_tests.git(work, ["rev-parse", "HEAD"])
+        let first = a.reword(head, "first pending message")
+        let second = b.reword(head, "second pending message")
+        hotfoot.history_tests.drive(mut a, move first)?
+        assert !a.failed
+        assert hotfoot.history_tests.git(work, ["log", "-1", "--format=%s"]) == "first pending message"
+        hotfoot.history_tests.drive(mut b, move second)?
+        assert !b.failed
+        assert hotfoot.history_tests.git(work, ["log", "-1", "--format=%s"]) == "second pending message"
+    }
+}

@@ -1,0 +1,974 @@
+/// Draws an `App` into a rectangle of a terminal grid.
+namespace hotfoot.view
+
+const TAB_WIDTH: u64 = 4
+const NUMBER_WIDTH: u64 = 5
+
+@derive(Copy)
+pub struct Rect {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Draws text at `x`, `y` in `r` and answers the column after it.
+priv fn put(mut g: terminal.Grid, r: Rect, x: u64, y: u64, text: str, style: terminal.Style) -> u64 {
+    if x >= r.w || y >= r.h { return x }
+    terminal.put_str_fit(mut g, r.x + x, r.y + y, r.w - x, text, style, .Right) - r.x
+}
+
+priv fn put_right(mut g: terminal.Grid, r: Rect, y: u64, text: str, style: terminal.Style) -> u64 {
+    let w = ui.tokens.str_width_with(text, .Unicode)
+    if w + 2 > r.w { return r.w }
+    let _ = put(mut g, r, r.w - w - 1, y, text, style)
+    r.w - w - 1
+}
+
+priv fn fill(mut g: terminal.Grid, r: Rect, y: u64, bg: terminal.Color, pal: hotfoot.theme.Palette) {
+    if y >= r.h { return }
+    terminal.clear_rect(mut g, ui.tokens.Area { x: r.x.to_u16(), y: (r.y + y).to_u16(), w: r.w.to_u16(), h: 1 }, hotfoot.theme.style(pal.fg, bg))
+}
+
+pub fn clear(mut g: terminal.Grid, pal: hotfoot.theme.Palette = hotfoot.theme.palette(.Dark)) {
+    let r = Rect { x: 0, y: 0, w: g.cols, h: g.rows }
+    for y in 0..g.rows { fill(mut g, r, y, pal.bg, pal) }
+    terminal.hide_cursor(mut g)
+}
+
+/// Both panes side by side, for a terminal that is not split by Rex.
+pub fn paint_both(mut g: terminal.Grid, mut a: hotfoot.app.App, focus: hotfoot.app.Pane) {
+    a.placed.clear()
+    let pal = a.palette()
+    let split = split_at(g.cols)
+    let h = std.u64.saturating_sub(g.rows, 1)
+    clear(mut g, pal)
+    paint_changes(mut g, Rect { x: 0, y: 0, w: split, h }, mut a, focus == .Changes, pal)
+    for y in 0..h { let _ = terminal.put_str(mut g, split, y, "\u{2502}", hotfoot.theme.style(pal.border, pal.bg)) }
+    let right = Rect { x: split + 1, y: 0, w: std.u64.saturating_sub(g.cols, split + 1), h }
+    paint_diff(mut g, right, mut a, focus == .Diff, pal)
+    paint_sheet(mut g, if a.pane == .Diff { right } else { Rect { x: 0, y: 0, w: split, h } }, a, pal)
+    paint_footer(mut g, Rect { x: 0, y: h, w: g.cols, h: 1 }, a, focus, pal)
+}
+
+/// The column of the line between the panes.
+pub fn split_at(cols: u64) -> u64 { std.num.clamp<u64>(cols * 2 / 5, 20, 72) }
+
+/// One pane with its own footer, for a block of its own.
+pub fn paint_pane(mut g: terminal.Grid, mut a: hotfoot.app.App, pane: hotfoot.app.Pane, active: bool) {
+    a.placed.clear()
+    let pal = a.palette()
+    let h = std.u64.saturating_sub(g.rows, 1)
+    let r = Rect { x: 0, y: 0, w: g.cols, h }
+    clear(mut g, pal)
+    if pane == .Changes { paint_changes(mut g, r, mut a, active, pal) } else { paint_diff(mut g, r, mut a, active, pal) }
+    if a.pane == pane { paint_sheet(mut g, r, a, pal) }
+    let foot = Rect { x: 0, y: h, w: g.cols, h: 1 }
+    if active || pane == .Changes { paint_footer(mut g, foot, a, pane, pal) }
+}
+
+// Changes
+
+/// The entry drawn at row `y` of the Changes pane.
+pub fn entry_at(a: hotfoot.app.App, y: u64) -> Option<u64> {
+    if y < a.header { return .None }
+    let i = a.top + y - a.header
+    if i < a.lines.len() && a.lines[i] is .Item(e) { .Some(e) } else { .None }
+}
+
+priv fn paint_changes(mut g: terminal.Grid, r: Rect, mut a: hotfoot.app.App, active: bool, pal: hotfoot.theme.Palette) {
+    let bg = pal.bg
+    if !a.found {
+        let _ = put(mut g, r, 1, 1, "Not a git repository", hotfoot.theme.bold(pal.yellow, bg))
+        let _ = put(mut g, r, 1, 2, a.cwd, hotfoot.theme.style(pal.dim, bg))
+        return
+    }
+    let top = paint_branch(mut g, r, a, pal)
+    a.header = top
+    a.height = std.u64.saturating_sub(r.h, top)
+    let row = a.lines.find_index({ l => l is .Item(e) && e == a.cursor }) ?? 0
+    let first = if row <= 2 { 0 } else { row - 1 }
+    if first < a.top { a.top = first }
+    if a.height > 0 && row >= a.top + a.height { a.top = row + 1 - a.height }
+    let above = ""
+    for y in 0..a.height {
+        let i = a.top + y
+        if i >= a.lines.len() { break }
+        if !(a.lines[i] is .Item(_)) { above = "" }
+        match a.lines[i] {
+            .Blank => (),
+            .Heading(text) => {
+                let style = hotfoot.theme.bold(pal.muted, bg)
+                let remote = text == a.repo.upstream || text == a.repo.trunk || a.repo.on_remote.find_index({ b => text == b.name || text.starts_with("${b.name}, ") }) is .Some(_)
+                let under = text.starts_with("On ") && !text.starts_with("On this branch")
+                if remote || under || text == a.repo.base {
+                    let kind = if remote { hotfoot.icon.BranchKind.Remote } else { hotfoot.icon.BranchKind.Local }
+                    let _ = put(mut g, r, 1, top + y, "${hotfoot.icon.branch(kind, a.repo.icons)}${if under { text[3..].clone() } else { text.clone() }}", style)
+                } else {
+                    let _ = put(mut g, r, 1, top + y, text, style)
+                }
+            }
+            .Item(e) => {
+                paint_entry(mut g, r, top + y, a, e, active, pal)
+                light_matches(mut g, r, top + y, a.sought(.Changes), pal)
+                // An age is said once for the commits that share it.
+                let old = if a.entries[e] is .Commit(n) { age(a.now, a.repo.commits[n].time) } else { "" }
+                if old.len() > 0 && old != above && r.w > 0 {
+                    let under = terminal.cell_style(g, r.x + r.w - 1, r.y + top + y).bg
+                    let _ = put_right(mut g, r, top + y, old, hotfoot.theme.style(pal.dim, under))
+                }
+                above = old.clone()
+                continue
+            }
+            .Ghost(n) => {
+                let c = a.motion.ghosts[n]
+                paint_arriving(mut g, r, top + y, c, a.left(c.hash), a.motion.clock / 45_000_000 + n * 101, bg, pal)
+            }
+            .Incoming(n) => {
+                let c = a.repo.incoming[n]
+                let seed = a.motion.clock / 90_000_000 + n * 101
+                let _ = put(mut g, r, 1, top + y, if a.pulling() { hotfoot.app.shimmer(c.subject, seed) } else { c.subject.clone() }, hotfoot.theme.style(pal.muted, bg))
+            }
+        }
+    }
+}
+
+/// Lights up every place on row `y` that says `needle`.
+priv fn light_matches(mut g: terminal.Grid, r: Rect, y: u64, needle: str, pal: hotfoot.theme.Palette) {
+    if needle.len() == 0 || y >= r.h { return }
+    let text = ""
+    let columns: Vec<u64> = []
+    for x in 0..r.w {
+        let c = terminal.cell_text(g, r.x + x, r.y + y)
+        for _ in 0..c.len() { columns.push(x) }
+        text.push(c)
+    }
+    let low = std.text.ascii_lower_str(text)
+    let want = std.text.ascii_lower_str(needle)
+    let at: u64 = 0
+    while (try low.find_from(want, at)) is .Ok(from) {
+        at = from + want.len()
+        let _ = put(mut g, r, columns[from], y, text[from..at], pal.found())
+    }
+}
+
+const WHEEL: [str; 10] = ["\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}", "\u{2827}", "\u{2807}", "\u{280f}"]
+
+/// Draws the letters of `text` that are near column `at` again, lit.
+priv fn sweep(mut g: terminal.Grid, r: Rect, x: u64, y: u64, text: str, at: u64, light: terminal.Color, edge: terminal.Color, bg: terminal.Color) {
+    let col = x
+    for c in text.chars() {
+        let letter = std.text.from_scalar(c)
+        let next = col + ui.tokens.str_width_with(letter, .Unicode)
+        if next > r.w { break }
+        let near = if col > at { col - at } else { at - col }
+        if near < 6 { let _ = put(mut g, r, col, y, letter, hotfoot.theme.bold(if near < 3 { light } else { edge }, bg)) }
+        col = next
+    }
+}
+
+/// Draws the branch and what is unusual about it, and answers how many rows that took.
+priv fn paint_branch(mut g: terminal.Grid, r: Rect, a: hotfoot.app.App, pal: hotfoot.theme.Palette) -> u64 {
+    let bg = pal.bg
+    let muted = hotfoot.theme.style(pal.muted, bg)
+    let s = a.repo
+    let folder = a.folder()
+    let edge = if folder.len() == 0 || a.titled { r.w } else { put_right(mut g, r, 0, folder, hotfoot.theme.style(pal.dim, bg)) }
+    let left = Rect { x: r.x, y: r.y, w: std.u64.saturating_sub(edge, 1), h: r.h }
+
+    let facts: Vec<(str, terminal.Style)> = []
+    let online = a.online()
+    if online.len() > 0 {
+        let wheel = if a.repo.motion { WHEEL[a.motion.clock / 80_000_000 % WHEEL.len()].clone() } else { "\u{2026}" }
+        facts.push(("$wheel $online", hotfoot.theme.bold(pal.cyan, bg)))
+    } else if s.operation != .None {
+        facts.push((match s.operation { .Rebase => if s.of > 0 { "rebasing ${s.at} of ${s.of}" } else { "rebasing" }, .Merge => "merging", .CherryPick => "cherry-picking", .None => "" }, hotfoot.theme.bold(pal.yellow, bg)))
+    }
+    // git has no branch checked out meanwhile, which says nothing about the remote one.
+    if s.upstream.len() == 0 { if s.operation != .Rebase && s.on_remote.find_index({ b => b.at == 0 }) is .None { facts.push(("not pushed", muted)) } }
+    else if !s.unfetched {
+        // Commits that only have another hash are no news.
+        let kept: u64 = 0
+        for c in s.commits { if c.kept { kept += 1 } }
+        let news = std.u64.saturating_sub(s.to_push, kept)
+        if news > 0 { facts.push(("\u{2191}$news", hotfoot.theme.style(pal.orange, bg))) }
+        if s.rewritten.theirs > 0 { facts.push(("\u{2193}${s.rewritten.theirs}", hotfoot.theme.style(pal.cyan, bg))) }
+    }
+    let unsigned: u64 = 0
+    for c in s.commits { if c.ahead && c.signature == .Unsigned { unsigned += 1 } }
+    if unsigned > 0 { facts.push(("${hotfoot.icon.signature(.Unsigned, s.icons, pal).0} $unsigned", hotfoot.theme.style(pal.yellow, bg))) }
+
+    // The facts stay in view beside a long name.
+    let taken: u64 = 0
+    for (text, _) in facts { taken += ui.tokens.str_width_with(text, .Unicode) + 1 }
+    let named = Rect { x: r.x, y: r.y, w: std.u64.saturating_sub(left.w, taken), h: r.h }
+    let named_at = 1 + if s.icons { 2u64 } else { 0u64 }
+    let x: u64 = 0
+    if !a.titled {
+        let _ = put(mut g, named, 1, 0, hotfoot.icon.branch(.Local, s.icons), hotfoot.theme.style(pal.pink, bg))
+        x = put(mut g, named, named_at, 0, s.branch, hotfoot.theme.bold(pal.pink, bg))
+    }
+    if online.len() > 0 && a.repo.motion && !a.titled {
+        sweep(mut g, named, named_at, 0, s.branch, a.motion.clock / 40_000_000 % (x + 10), pal.bright, pal.cyan, bg)
+    }
+    for (text, style) in facts { x = put(mut g, left, x + 1, 0, text, style) }
+
+    let y: u64 = if a.titled && facts.len() == 0 { 0 } else { 1 }
+    for (text, style) in header_notes(s, pal) { let _ = put(mut g, r, 1, y, text, style); y += 1 }
+    if y == 0 { 0 } else { y + 1 }
+}
+
+/// What needs a line of its own under the branch: nothing, when all is as usual.
+priv fn header_notes(s: hotfoot.repo.Snapshot, pal: hotfoot.theme.Palette) -> Vec<(str, terminal.Style)> {
+    let bg = pal.bg
+    let muted = hotfoot.theme.style(pal.muted, bg)
+    let out: Vec<(str, terminal.Style)> = []
+    if s.unfetched {
+        out.push(("${s.upstream} has newer commits: press p", hotfoot.theme.style(pal.cyan, bg)))
+    } else if s.upstream.len() > 0 && s.upstream != "origin/${s.branch}" && s.upstream != "${s.trunk.split("/")[0]}/${s.branch}" {
+        out.push(("follows ${s.upstream}", muted))
+    }
+    if s.rewritten.old > 0 && s.operation == .None {
+        let what = if s.to_push > 0 { "rewritten: P replaces" } else { "taken back: P removes, p returns" }
+        out.push(("$what ${s.rewritten.old} on ${s.upstream}", hotfoot.theme.style(pal.orange, bg)))
+    }
+    if s.conflicts.len() > 0 {
+        let files = if s.conflicts.len() == 1 { s.conflicts[0].clone() } else { "${s.conflicts.len()} files" }
+        out.push(("\u{2717} conflicts with ${s.base} in $files", hotfoot.theme.bold(pal.red, bg)))
+    } else if s.base.len() > 0 && s.behind_base > 0 {
+        let note = if s.conflicts_known { "${s.behind_base} behind ${s.base}, no conflicts" } else { "${s.behind_base} behind ${s.base}" }
+        out.push((note, muted))
+    }
+    out
+}
+
+priv fn paint_entry(mut g: terminal.Grid, r: Rect, y: u64, a: hotfoot.app.App, e: u64, active: bool, pal: hotfoot.theme.Palette) {
+    let on = e == a.cursor
+    let bg = if on { if active { pal.selected } else { pal.resting } } else { pal.bg }
+    if shine(a, e, bg, pal) is .Some(light) { bg = light; fill(mut g, r, y, bg, pal) }
+    if on {
+        fill(mut g, r, y, bg, pal)
+        let _ = put(mut g, r, 0, y, if a.mode is .Carry { .. } { "\u{21c5}" } else { "\u{258c}" }, hotfoot.theme.bold(pal.pink, bg))
+    }
+    match a.entries[e] {
+        .File(i) => paint_file(mut g, r, y, a.repo.files[i], a.nests[i], a.repo.icons, bg, pal),
+        .Dir(i) => {
+            let d = a.dirs[i]
+            let x = put(mut g, r, 1 + d.depth * 2, y, if a.is_folded(d) { "\u{25b8}" } else { "\u{25be}" }, hotfoot.theme.style(pal.muted, bg)) + 1
+            let x = put(mut g, r, x, y, d.name(), hotfoot.theme.style(pal.fg, bg)) + 1
+            if a.is_folded(d) { let _ = put(mut g, r, x, y, "${d.files.len()}", hotfoot.theme.style(pal.dim, bg)) }
+        }
+        .Stashes => {
+            let x = put(mut g, r, 1, y, if a.stashes_open { "\u{25be}" } else { "\u{25b8}" }, hotfoot.theme.style(pal.muted, bg)) + 1
+            let _ = put(mut g, r, x, y, "Stashes ${a.repo.stashes.len()}", hotfoot.theme.style(pal.muted, bg))
+        }
+        .Stash(i) => {
+            let s = a.repo.stashes[i]
+            let x = put(mut g, r, 3, y, s.ref_name, hotfoot.theme.style(pal.cyan, bg)) + 1
+            let _ = put(mut g, r, x, y, s.subject, hotfoot.theme.style(pal.fg, bg))
+        }
+        .Commit(i) => if a.settled(a.repo.commits[i].hash) is .Some(part) {
+            paint_arriving(mut g, r, y, a.repo.commits[i], part, a.motion.clock / 45_000_000 + i * 101, bg, pal)
+        } else {
+            paint_commit(mut g, r, y, a, i, bg, pal)
+        },
+        .Pull => if a.pull_request is .Some(p) {
+            paint_pull(mut g, r, y, a, p, bg, pal)
+            if a.cheer() is .Some(part) { paint_light(mut g, r, y, p, a.repo.icons, part, bg, pal) }
+        },
+        .Branch(i) => if a.repo.stack is .Some(s) { paint_layer(mut g, r, y, s.branches[i], s.branches[i].branch == a.repo.branch, a.repo.icons, bg, pal) },
+    }
+}
+
+/// The background of a row that something has just happened to.
+priv fn shine(a: hotfoot.app.App, e: u64, under: terminal.Color, pal: hotfoot.theme.Palette) -> Option<terminal.Color> {
+    match a.entries[e] {
+        .File(i) => landed_on(a, [i], under, pal),
+        .Dir(i) => if a.is_folded(a.dirs[i]) { landed_on(a, a.dirs[i].files, under, pal) } else { .None },
+        .Pull => if a.alarm() > 0 { .Some(pal.glow(pal.red, under, 1000 - a.alarm())) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn landed_on(a: hotfoot.app.App, files: Vec<u64>, under: terminal.Color, pal: hotfoot.theme.Palette) -> Option<terminal.Color> {
+    for i in files {
+        if a.landing(a.repo.files[i]) is .Some(part) { return .Some(pal.glow(if a.repo.files[i].area == .Staged { pal.green } else { pal.cyan }, under, part)) }
+    }
+    .None
+}
+
+pub fn pull_state(p: hotfoot.app.PullRequest, pal: hotfoot.theme.Palette = hotfoot.theme.palette(.Dark)) -> (str, terminal.Color) {
+    match p.state {
+        "MERGED" => ("merged", pal.tone(.Type)),
+        "CLOSED" => ("closed", pal.red),
+        _ => if p.draft { ("draft", pal.muted) } else { ("open", pal.green) },
+    }
+}
+
+/// What is left before a pull request can go in, in a word and its colour.
+pub fn pull_health(p: hotfoot.app.PullRequest, pal: hotfoot.theme.Palette = hotfoot.theme.palette(.Dark)) -> (str, terminal.Color) {
+    if p.state != "OPEN" { return ("", pal.dim) }
+    let (passed, failed, running, _) = p.tally()
+    let review = p.review ?? ""
+    let s = p.merge_state()
+    if s.queued {
+        let (place, state) = if s.entry is .Some(e) { (e.position, e.state.clone()) } else { (0u64, "") }
+        if state == "UNMERGEABLE" { return ("\u{2717} stuck in the queue", pal.red) }
+        return (if place > 0 { "\u{25cf} number $place in the queue" } else { "\u{25cf} in the queue" }, pal.cyan)
+    }
+    if p.waiting { return ("\u{25cf} checks starting", pal.yellow) }
+    let (word, colour) = checks_health(p, passed, failed, running, review, pal)
+    if s.auto is .Some(_) && word.len() > 0 { ("$word, merges when ready", colour) } else { (word, colour) }
+}
+
+priv fn checks_health(p: hotfoot.app.PullRequest, passed: u64, failed: u64, running: u64, review: str, pal: hotfoot.theme.Palette) -> (str, terminal.Color) {
+    if failed > 0 { ("\u{2717} $failed failed", pal.red) }
+    else if p.mergeable is .Some(m) && m == "CONFLICTING" { ("\u{2717} conflicts", pal.red) }
+    else if review == "CHANGES_REQUESTED" { ("\u{2717} changes requested", pal.red) }
+    else if running > 0 { ("\u{25cf} $running running", pal.yellow) }
+    else if review == "APPROVED" { ("\u{2713} approved", pal.green) }
+    else if review == "REVIEW_REQUIRED" { ("\u{25cf} needs review", pal.yellow) }
+    else if passed > 0 { ("\u{2713} checks", pal.green) }
+    else { ("", pal.dim) }
+}
+
+const MOST_DOTS: u64 = 10
+
+/// A dot for each check, or for as many as each stands for: passed, failed, and not there yet. While
+/// answers come in, only `shown` of those that have ended have theirs.
+pub fn check_dots(p: hotfoot.app.PullRequest, shown: Option<u64>) -> (u64, u64, u64) {
+    let (passed, failed, running, _) = p.tally()
+    let all = passed + failed + running
+    if all == 0 { return (0, 0, 0) }
+    let dots = std.num.min<u64>(all, MOST_DOTS)
+    let good = passed * dots / all
+    // One that has failed is never rounded away.
+    let bad = if failed == 0 { 0u64 } else { std.num.clamp<u64>(failed * dots / all, 1, std.num.max<u64>(dots - good, 1)) }
+    if good + bad > dots { good = dots - bad }
+    let most = if shown is .Some(n) { n * dots / all } else { dots }
+    good = std.num.min<u64>(good, most)
+    bad = std.num.min<u64>(bad, most - good)
+    (good, bad, dots - good - bad)
+}
+
+priv fn paint_pull(mut g: terminal.Grid, r: Rect, y: u64, a: hotfoot.app.App, p: hotfoot.app.PullRequest, bg: terminal.Color, pal: hotfoot.theme.Palette) {
+    let icons = a.repo.icons
+    let (health, health_colour) = pull_health(p, pal)
+    let (good, bad, left) = check_dots(p, a.dots_shown())
+    let dots = good + bad + left
+    let dotted = p.state == "OPEN" && !p.waiting && left > 0 && r.w > 44
+    // The dots stand in for the one that begins the words.
+    if dotted { health = health.strip_prefix("\u{25cf} ") ?? health }
+    let edge = if dotted {
+        let at = put_right(mut g, r, y, "${std.text.repeat("\u{25cf}", dots)} $health", hotfoot.theme.style(health_colour, bg))
+        if at < r.w {
+            let x = put(mut g, r, at, y, std.text.repeat("\u{25cf}", good), hotfoot.theme.style(pal.green, bg))
+            x = put(mut g, r, x, y, std.text.repeat("\u{25cf}", bad), hotfoot.theme.style(pal.red, bg))
+            let _ = put(mut g, r, x, y, std.text.repeat("\u{25cb}", left), hotfoot.theme.style(pal.faint, bg))
+        }
+        at
+    } else if health.len() > 0 { put_right(mut g, r, y, health, hotfoot.theme.style(health_colour, bg)) } else { r.w }
+    let (word, colour) = pull_state(p, pal)
+    let left = Rect { x: r.x, y: r.y, w: std.u64.saturating_sub(edge, 1), h: r.h }
+    let x = put(mut g, left, 1, y, if icons { "${hotfoot.icon.pull(word, true)}#${p.number} " } else { "#${p.number} $word " }, hotfoot.theme.bold(colour, bg))
+    let _ = put(mut g, left, x, y, p.title, hotfoot.theme.style(pal.fg, bg))
+}
+
+/// A light that runs along a pull request, `part` thousandths of the way.
+priv fn paint_light(mut g: terminal.Grid, r: Rect, y: u64, p: hotfoot.app.PullRequest, icons: bool, part: u64, bg: terminal.Color, pal: hotfoot.theme.Palette) {
+    let (health, _) = pull_health(p, pal)
+    let left = Rect { x: r.x, y: r.y, w: std.u64.saturating_sub(r.w, ui.tokens.str_width_with(health, .Unicode) + 3), h: r.h }
+    let (word, _) = pull_state(p, pal)
+    sweep(mut g, left, 1, y, if icons { "${hotfoot.icon.pull(word, true)}#${p.number} ${p.title}" } else { "#${p.number} $word ${p.title}" }, part * (r.w + 8) / 1000, pal.bright, pal.green, bg)
+}
+
+/// A branch of the stack.
+priv fn paint_layer(mut g: terminal.Grid, r: Rect, y: u64, b: hotfoot.stack.Branch, here: bool, icons: bool, bg: terminal.Color, pal: hotfoot.theme.Palette) {
+    let (mark, colour) = if b.merged() { (if icons { "\u{f419}" } else { "\u{2713}" }, pal.tone(.Type)) }
+        else if here { (if icons { "\u{f418}" } else { "\u{25cf}" }, pal.pink) }
+        else { (if icons { "\u{f418}" } else { "\u{25cb}" }, pal.dim) }
+    let _ = put(mut g, r, 1, y, mark, hotfoot.theme.bold(colour, bg))
+    let ink = if here { hotfoot.theme.bold(pal.bright, bg) } else { hotfoot.theme.style(pal.fg, bg) }
+    let x = put(mut g, r, 3, y, b.branch, ink) + 1
+    if b.pull_request is .Some(p) && p.number > 0 { x = put(mut g, r, x, y, "#${p.number}", hotfoot.theme.style(pal.dim, bg)) + 1 }
+    if b.stale { let _ = put(mut g, r, x, y, "needs restack", hotfoot.theme.style(pal.yellow, bg)) }
+}
+
+priv fn paint_file(mut g: terminal.Grid, r: Rect, y: u64, f: hotfoot.repo.File, nest: hotfoot.app.Nest, icons: bool, bg: terminal.Color, pal: hotfoot.theme.Palette) {
+    let (mark, colour) = hotfoot.icon.file(f.status, icons, pal)
+    let x = put(mut g, r, 1 + nest.depth * 2, y, mark, hotfoot.theme.bold(colour, bg)) + 1
+    let slash = f.path.rfind("/") ?? f.path.len()
+    let base = if slash < f.path.len() { slash + 1 } else { 0 }
+    let name = f.path[base..].clone()
+    let x = put(mut g, r, x, y, name, hotfoot.theme.style(pal.bright, bg)) + 1
+    let place = if f.from.len() > 0 { "from ${f.from}" } else if base > nest.from { f.path[nest.from..base].clone() } else { "" }
+    let _ = put(mut g, r, x, y, place, hotfoot.theme.style(pal.dim, bg))
+}
+
+/// A commit that settles out of noise. `part` is how far it is, in thousandths.
+priv fn paint_arriving(mut g: terminal.Grid, r: Rect, y: u64, c: hotfoot.repo.Commit, part: u64, seed: u64, bg: terminal.Color, pal: hotfoot.theme.Palette) {
+    let glow = hotfoot.theme.bold(if seed % 3 == 0 { pal.pink } else { pal.cyan }, bg)
+    let (subject, tail) = hotfoot.app.settling(c.subject, part, seed + 17)
+    let x = put(mut g, r, 1, y, subject, hotfoot.theme.style(pal.bright, bg))
+    let _ = put(mut g, r, x, y, tail, glow)
+}
+
+priv fn paint_commit(mut g: terminal.Grid, r: Rect, y: u64, a: hotfoot.app.App, i: u64, bg: terminal.Color, pal: hotfoot.theme.Palette) {
+    let c = a.repo.commits[i]
+    // The ages have a column of their own, and so does the key that adds the staged lines to where
+    // they were last changed.
+    let here = a.belongs(c.hash) > 0
+    let middle = Rect { x: r.x, y: r.y, w: std.u64.saturating_sub(r.w, if here { 8 } else { 6 }), h: r.h }
+    if here { let _ = put(mut g, r, middle.w + 1, y, "A", hotfoot.theme.bold(pal.green, bg)) }
+    if a.is_unseen(c) && a.selected() != .Some(hotfoot.app.Entry.Commit(i)) { let _ = put(mut g, r, 0, y, "\u{2022}", hotfoot.theme.bold(pal.cyan, bg)) }
+    let usual = if a.cooling(c.hash) is .Some(part) { pal.cooling(part) } else if c.ahead && !c.pushed() && !c.kept { pal.bright } else if c.ahead { pal.muted } else { pal.dim }
+    let badge = a.badge_of(i)
+    let ink = match badge {
+        .Plain => if c.signature == .Bad { pal.red } else if c.signature == .Unsigned && c.ahead { pal.unsigned(c.pushed() || c.kept) } else { usual },
+        .Later => pal.unsigned(c.pushed() || c.kept),
+        .Signed => pal.green,
+        .Flash => pal.bright,
+        .Waiting(_) => pal.pink,
+    }
+    let from = kind_end(c.subject)
+    let soft = if c.ahead { pal.dim } else { pal.faint }
+    if a.faded(c.hash) is .Some(part) { ink = pal.leaving(ink, part); soft = pal.leaving(soft, part) }
+    let x = put(mut g, middle, 1, y, c.subject[0..from].clone(), hotfoot.theme.style(soft, bg))
+    let _ = put(mut g, middle, x, y, c.subject[from..].clone(), hotfoot.theme.style(ink, bg))
+    if badge is .Waiting(_) && a.repo.motion {
+        sweep(mut g, middle, 1, y, c.subject, a.motion.clock / 30_000_000 % 50, pal.bright, pal.pink, bg)
+    }
+}
+
+/// Where the text of a subject starts, after a kind such as `feat(kit)!: `.
+pub fn kind_end(subject: str) -> u64 {
+    let colon = subject.find(": ") ?? return 0
+    let kind = subject[0..colon].clone()
+    let open = kind.find("(") ?? kind.len()
+    if open < kind.len() && !kind.ends_with(")") && !kind.ends_with(")!") { return 0 }
+    let end = if open > 0 && kind.byte(open - 1) == '!' { open - 1 } else { open }
+    if end == 0 || end > 12 { return 0 }
+    for i in 0..end { if kind.byte(i) < 'a' || kind.byte(i) > 'z' { return 0 } }
+    colon + 2
+}
+
+pub fn age(now: u64, then: u64) -> str {
+    let s = std.u64.saturating_sub(now, then)
+    if s < 60 { "now" }
+    else if s < 3600 { "${s / 60}m" }
+    else if s < 86_400 { "${s / 3600}h" }
+    else if s < 31_536_000 { "${s / 86_400}d" }
+    else { "${s / 31_536_000}y" }
+}
+
+// Diff
+
+/// The diff row drawn at row `y` of the Diff pane.
+pub fn diff_row_at(a: hotfoot.app.App, y: u64) -> Option<u64> {
+    let i = a.diff_top + y
+    if i < a.diff.rows.len() { .Some(i) } else { .None }
+}
+
+priv fn paint_diff(mut g: terminal.Grid, r: Rect, mut a: hotfoot.app.App, active: bool, pal: hotfoot.theme.Palette) {
+    if a.mode is .Help { paint_help(mut g, r, mut a, pal); return }
+    a.diff_height = r.h
+    a.diff_width = r.w
+    let first = a.repeated(r.w)
+    a.diff_cursor = std.num.max<u64>(a.diff_cursor, first)
+    a.diff_top = std.num.max<u64>(a.diff_top, first)
+    if a.diff_cursor < a.diff_top { a.diff_top = a.diff_cursor }
+    let last = if a.mode is .Edit { below, .. } && below { a.diff_cursor + 1 } else { a.diff_cursor }
+    if r.h > 0 && last >= a.diff_top + r.h { a.diff_top = last + 1 - r.h }
+    if a.diff.rows.len() == 0 && a.found {
+        let _ = put(mut g, r, 2, 1, "Nothing to show", hotfoot.theme.style(pal.dim, pal.bg))
+        return
+    }
+    let picked: Vec<bool> = if active && a.selected() is .Some(.File(_)) | .Some(.Commit(_)) { a.picked() } else { [] }
+    let span = if a.mark is .Some(m) { (std.num.min<u64>(m, a.diff_cursor), std.num.max<u64>(m, a.diff_cursor)) } else { (a.diff_cursor, a.diff_cursor) }
+    let y: u64 = 0
+    let i = a.diff_top
+    while y < r.h && i < a.diff.rows.len() {
+        if a.mode is .Edit { input, row, below } && row == i {
+            if below { paint_row(mut g, r, y, a.diff.rows[i], false, pal); y += 1 }
+            if y < r.h { paint_edit(mut g, r, y, input, pal) }
+        } else {
+            let on = active && i >= span.0 && i <= span.1
+            if i < a.title_rows && a.shows_commit() { paint_title(mut g, r, y, a, i, on, pal) } else { paint_row(mut g, r, y, a.diff.rows[i], on, pal) }
+            light_matches(mut g, r, y, a.sought(.Diff), pal)
+            if i < picked.len() && picked[i] && a.diff.changed_at(i) {
+                let at = r.x + NUMBER_WIDTH
+                let under = terminal.cell_style(g, at, r.y + y).bg
+                let _ = put(mut g, r, NUMBER_WIDTH, y, "\u{258c}", hotfoot.theme.bold(pal.pink, under))
+            }
+        }
+        y += 1
+        i += 1
+    }
+    place_pictures(r, mut a)
+}
+
+/// Notes where the images of the rows on screen go: before on the left, after on the right.
+priv fn place_pictures(r: Rect, mut a: hotfoot.app.App) {
+    // Text can't be drawn over an image, so they make way for whatever opens on top.
+    if !a.graphics || !(a.mode is .Browse) { return }
+    let half = std.u64.saturating_sub(r.w, 5) / 2
+    let y: u64 = 0
+    while y < r.h && a.diff_top + y < a.diff.rows.len() {
+        let row = a.diff_top + y
+        let .Some(slice) = a.diff.rows[row].picture else { y += 1; continue }
+        let (n, from) = (slice.pair, slice.row)
+        let rows = a.pictures[n].rows
+        let count = std.num.min<u64>(rows - from, r.h - y)
+        for (p, x) in [(a.pictures[n].old.clone(), 2u64), (a.pictures[n].new.clone(), half + 3)] {
+            if p is .Some(q) && hotfoot.picture.place(q, r.x + x, r.y + y, half, from, from + count, a.cell, rows) is .Some(at) { a.placed.push(at) }
+        }
+        y += count
+    }
+}
+
+priv fn paint_row(mut g: terminal.Grid, r: Rect, y: u64, row: hotfoot.diff.Row, on: bool, pal: hotfoot.theme.Palette) {
+    let plain = if on { pal.selected } else { pal.bg }
+    match row.kind {
+        .File => {
+            fill(mut g, r, y, if on { plain } else { pal.raised }, pal)
+            let _ = put(mut g, r, 1, y, row.text, hotfoot.theme.bold(pal.bright, if on { plain } else { pal.raised }))
+            return
+        }
+        .Hunk => {
+            fill(mut g, r, y, plain, pal)
+            // The lines have their numbers, so only the place is left to say.
+            let _ = put(mut g, r, NUMBER_WIDTH - 1, y, "\u{22ee}", hotfoot.theme.style(pal.faint, plain))
+            let _ = put(mut g, r, NUMBER_WIDTH + 3, y, expand(hunk_place(row.text)), hotfoot.theme.style(pal.dim, plain))
+            return
+        }
+        .Note | .NoNewline => {
+            fill(mut g, r, y, plain, pal)
+            let _ = put(mut g, r, 1, y, expand(row.text), hotfoot.theme.style(pal.muted, plain))
+            for (mark, colour) in [("\u{2717}", pal.red), ("\u{2713}", pal.green), ("\u{25cf}", pal.yellow)] {
+                if row.text.starts_with("$mark ") { let _ = put(mut g, r, 1, y, if mark == "\u{2717}" { row.text } else { mark }, hotfoot.theme.bold(colour, plain)) }
+            }
+            return
+        }
+        .Picture => { fill(mut g, r, y, plain, pal); return }
+        .Side => {
+            let ink = if row.side is .Some(s) && s.second { pal.pink } else { pal.cyan }
+            let bg = if on { plain } else { pal.tint(ink) }
+            fill(mut g, r, y, bg, pal)
+            let _ = put(mut g, r, NUMBER_WIDTH + 1, y, row.text, hotfoot.theme.bold(ink, bg))
+            return
+        }
+        .Context | .Add | .Del | .Ours | .Theirs => (),
+    }
+    let (base, word, sign, ink) = match row.kind {
+        .Add => (pal.added, pal.added_word, "+", pal.green),
+        .Del => (pal.removed, pal.removed_word, "-", pal.red),
+        .Ours => (pal.tint(pal.cyan), pal.tint(pal.cyan), "\u{258f}", pal.cyan),
+        .Theirs => (pal.tint(pal.pink), pal.tint(pal.pink), "\u{258f}", pal.pink),
+        _ => (pal.bg, pal.bg, " ", pal.faint),
+    }
+    let bg = if on { plain } else { base }
+    fill(mut g, r, y, bg, pal)
+    let number = if row.kind == .Del { row.old } else { row.new }
+    let digits = "$number"
+    let pad = std.u64.saturating_sub(NUMBER_WIDTH, digits.len())
+    let _ = put(mut g, r, pad, y, digits, hotfoot.theme.style(if on { pal.bright } else { pal.faint }, bg))
+    let _ = put(mut g, r, NUMBER_WIDTH + 1, y, sign, hotfoot.theme.bold(ink, bg))
+    paint_code(mut g, r, y, row, bg, word, on || row.kind != .Context, pal)
+}
+
+/// The function or heading that git names after the numbers of a hunk.
+pub fn hunk_place(text: str) -> str {
+    let last = text.rfind("@@") ?? return text.clone()
+    let first = text.find(" @@") ?? last
+    // The place itself can have the same signs in it.
+    let from = std.num.min<u64>(first + 1, last)
+    while from < text.len() && text.byte(from) == '@' { from += 1 }
+    text[from..].trim().clone()
+}
+
+/// The subject of the commit in the diff pane, or the facts under it.
+priv fn paint_title(mut g: terminal.Grid, r: Rect, y: u64, a: hotfoot.app.App, i: u64, on: bool, pal: hotfoot.theme.Palette) {
+    let bg = if on { pal.selected } else { pal.bg }
+    fill(mut g, r, y, bg, pal)
+    if i + 1 < a.title_rows { let _ = put(mut g, r, 1, y, a.diff.rows[0].text, hotfoot.theme.bold(pal.bright, bg)); return }
+    let x: u64 = 1
+    for fact in a.about_commit().split("   ") {
+        let colour = match fact { "not signed" => pal.yellow, "bad signature" => pal.red, "verified" => pal.green, "not pushed" => pal.orange, _ => pal.dim }
+        x = put(mut g, r, x, y, fact, hotfoot.theme.style(colour, bg)) + 2
+    }
+}
+
+/// The byte that a line is drawn from in `room` columns: its start, or a little before what changed
+/// when that would be past the edge.
+pub fn first_shown(row: hotfoot.diff.Row, room: u64) -> u64 {
+    if row.changed_to <= row.changed_from || row.changed_from < room * 3 / 4 { return 0 }
+    let at = row.changed_from - room / 4
+    while at > 0 && !hotfoot.diff.boundary(row.text, at) { at -= 1 }
+    at
+}
+
+/// Draws a line in runs that share a syntax colour and a background.
+priv fn paint_code(mut g: terminal.Grid, r: Rect, y: u64, row: hotfoot.diff.Row, bg: terminal.Color, word: terminal.Color, vivid: bool, pal: hotfoot.theme.Palette) {
+    let x: u64 = NUMBER_WIDTH + 3
+    let col: u64 = 0
+    let at = first_shown(row, std.u64.saturating_sub(r.w, x))
+    let span: u64 = 0
+    if at > 0 { x = put(mut g, r, x, y, "\u{2026}", hotfoot.theme.style(pal.dim, bg)) }
+    while at < row.text.len() && x < r.w {
+        while span < row.spans.len() && row.spans[span].end <= at { span += 1 }
+        let to = row.text.len()
+        let tone = syntax.Tone.Plain
+        if span < row.spans.len() {
+            if row.spans[span].start <= at { to = row.spans[span].end; tone = row.spans[span].tone } else { to = row.spans[span].start }
+        }
+        let inside = at >= row.changed_from && at < row.changed_to
+        if at < row.changed_from { to = std.num.min<u64>(to, row.changed_from) }
+        if inside { to = std.num.min<u64>(to, row.changed_to) }
+        let piece = row.text[at..to].clone()
+        if piece.contains("\t") { piece = expand_from(piece, col) }
+        let next = put(mut g, r, x, y, piece, hotfoot.theme.style(if vivid { pal.tone(tone) } else { pal.quiet(tone) }, if inside { word } else { bg }))
+        col += next - x
+        x = next
+        at = to
+    }
+}
+
+priv fn expand(s: str) -> str { if s.contains("\t") { expand_from(s, 0) } else { s.clone() } }
+
+/// `s` with tabs as spaces, when it starts at column `col`.
+pub fn expand_from(s: str, col: u64) -> str {
+    let out = ""
+    let at = col
+    let parts = s.split("\t")
+    for i in 0..parts.len() {
+        if i > 0 {
+            let n = TAB_WIDTH - at % TAB_WIDTH
+            out.push(std.text.repeat(" ", n))
+            at += n
+        }
+        out.push(parts[i])
+        at += ui.tokens.str_width_with(parts[i], .Unicode)
+    }
+    out
+}
+
+priv fn paint_edit(mut g: terminal.Grid, r: Rect, y: u64, input: hotfoot.input.Input, pal: hotfoot.theme.Palette) {
+    let bg = pal.raised
+    fill(mut g, r, y, bg, pal)
+    let _ = put(mut g, r, NUMBER_WIDTH - 1, y, "\u{270e}", hotfoot.theme.bold(pal.pink, bg))
+    paint_input(mut g, r, NUMBER_WIDTH + 3, y, input, bg, pal)
+}
+
+/// Where a subject gets long, and where git and GitHub begin to cut it off.
+const LONG_SUBJECT: u64 = 50
+const LONGEST_SUBJECT: u64 = 72
+
+/// Draws a text field from `x` to the edge, scrolled so that the caret shows. The end of a `subject`
+/// that is too long has another colour.
+priv fn paint_input(mut g: terminal.Grid, r: Rect, x: u64, y: u64, input: hotfoot.input.Input, bg: terminal.Color, pal: hotfoot.theme.Palette, subject: bool = false) {
+    let room = std.u64.saturating_sub(r.w, x + 1)
+    let left = expand(input.text[0..input.at].clone())
+    let caret = ui.tokens.str_width_with(left, .Unicode)
+    let from: u64 = 0
+    let hidden: u64 = 0
+    while caret - hidden > room && from < left.len() {
+        let to = from + 1
+        while to < left.len() && !hotfoot.diff.boundary(left, to) { to += 1 }
+        hidden += ui.tokens.str_width_with(left[from..to], .Unicode)
+        from = to
+    }
+    let style = hotfoot.theme.style(pal.bright, bg)
+    let whole = "$left${expand_from(input.text[input.at..], caret)}"
+    let ends = if subject { [nth(whole, LONG_SUBJECT), nth(whole, LONGEST_SUBJECT), whole.len()] } else { [whole.len(), whole.len(), whole.len()] }
+    let col = x
+    let start = from
+    for i in 0..3u64 {
+        let end = std.num.max<u64>(ends[i], start)
+        let ink = if i == 0 { style } else { hotfoot.theme.style(if i == 1 { pal.yellow } else { pal.red }, bg) }
+        if end > start && col < r.w { col = put(mut g, r, col, y, whole[start..end], ink) }
+        start = end
+    }
+    let at = x + std.u64.saturating_sub(caret, hidden)
+    if at < r.w { terminal.set_cursor(mut g, r.x + at, r.y + y, true) }
+}
+
+/// Where character `n` of `s` starts, or its end.
+priv fn nth(s: str, n: u64) -> u64 {
+    let i: u64 = 0
+    let at: u64 = 0
+    while at < s.len() && i < n {
+        at += 1
+        while at < s.len() && !hotfoot.diff.boundary(s, at) { at += 1 }
+        i += 1
+    }
+    at
+}
+
+// Questions, menus and lists, at the bottom of the pane that asked
+
+/// `text` in lines of at most `width` columns, broken at spaces.
+pub fn wrap(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        if line.len() > 0 && ui.tokens.str_width_with(line, .Unicode) + 1 + ui.tokens.str_width_with(word, .Unicode) > width {
+            out.push(line)
+            line = word.clone()
+        } else {
+            if line.len() > 0 { line.push(" ") }
+            line.push(word)
+        }
+    }
+    out.push(line)
+    out
+}
+
+priv fn paint_sheet(mut g: terminal.Grid, r: Rect, a: hotfoot.app.App, pal: hotfoot.theme.Palette) {
+    match a.mode {
+        .Confirm { text, .. } => {
+            let lines = wrap(text, std.u64.saturating_sub(r.w, 4))
+            let s = sheet(mut g, r, lines.len(), pal)
+            for i in 0..lines.len() { let _ = put(mut g, s, 2, i + 1, lines[i], hotfoot.theme.bold(pal.yellow, pal.raised)) }
+        }
+        .Menu { title, choices, .. } => {
+            let s = sheet(mut g, r, choices.len() + 1, pal)
+            let bg = pal.raised
+            let _ = put(mut g, s, 2, 1, title, hotfoot.theme.bold(pal.bright, bg))
+            for i in 0..choices.len() {
+                let _ = put(mut g, s, 2, i + 2, std.text.from_scalar(choices[i].key.to_u32()), hotfoot.theme.bold(pal.pink, bg))
+                let _ = put(mut g, s, 5, i + 2, choices[i].label, hotfoot.theme.style(pal.fg, bg))
+            }
+        }
+        .Pick { picker, .. } => if a.popup != .Open { paint_picker(mut g, r, picker, pal) },
+        .Ask { .. } => if a.popup != .Open && a.no_popup.len() > 0 && r.h > 0 {
+            fill(mut g, r, r.h - 1, pal.raised, pal)
+            let _ = put(mut g, r, 1, r.h - 1, a.no_popup, hotfoot.theme.style(pal.muted, pal.raised))
+        },
+        _ => (),
+    }
+}
+
+/// Clears room for `rows` rows and a border row at the bottom of `r`.
+priv fn sheet(mut g: terminal.Grid, r: Rect, rows: u64, pal: hotfoot.theme.Palette) -> Rect {
+    let h = std.num.min<u64>(rows + 1, r.h)
+    let s = Rect { x: r.x, y: r.y + r.h - h, w: r.w, h }
+    for y in 0..h { fill(mut g, s, y, pal.raised, pal) }
+    let _ = put(mut g, s, 0, 0, std.text.repeat("\u{2500}", r.w), hotfoot.theme.style(pal.pink, pal.bg))
+    s
+}
+
+priv fn paint_picker(mut g: terminal.Grid, r: Rect, p: hotfoot.pick.Picker, pal: hotfoot.theme.Palette) {
+    let bg = pal.raised
+    let shown = p.shown()
+    let fresh = p.new_name()
+    let count = shown.len() + if fresh is .Some(_) { 1u64 } else { 0u64 }
+    let room = std.num.clamp<u64>(count, 1, std.num.max<u64>(std.num.min<u64>(std.u64.saturating_sub(r.h, 4), 14), 1))
+    let s = sheet(mut g, r, room + 1, pal)
+    let x = put(mut g, s, 2, 1, "${p.title} ", hotfoot.theme.bold(pal.pink, bg))
+    paint_input(mut g, s, x, 1, p.input, bg, pal)
+    if count == 0 { let _ = put(mut g, s, 2, 2, "Nothing matches", hotfoot.theme.style(pal.dim, bg)); return }
+    let top = if p.cursor >= room { p.cursor + 1 - room } else { 0 }
+    for y in 0..room {
+        let i = top + y
+        if i >= count { break }
+        let row = if i == p.cursor { pal.selected } else { bg }
+        fill(mut g, s, y + 2, row, pal)
+        if i < shown.len() {
+            let item = p.items[shown[i]].clone()
+            let at = put(mut g, s, 2, y + 2, item.value, hotfoot.theme.style(pal.fg, row)) + 2
+            let _ = put(mut g, s, at, y + 2, item.detail, hotfoot.theme.style(pal.dim, row))
+        } else if fresh is .Some(name) {
+            let at = put(mut g, s, 2, y + 2, name, hotfoot.theme.bold(pal.green, row)) + 2
+            let _ = put(mut g, s, at, y + 2, p.otherwise, hotfoot.theme.style(pal.dim, row))
+        }
+    }
+}
+
+// Footer and help
+
+priv fn paint_footer(mut g: terminal.Grid, r: Rect, a: hotfoot.app.App, pane: hotfoot.app.Pane, pal: hotfoot.theme.Palette) {
+    let bg = pal.raised
+    fill(mut g, r, 0, bg, pal)
+    let dim = hotfoot.theme.style(pal.muted, bg)
+    if a.popup == .Open { let _ = put(mut g, r, 1, 0, "answer in the popup, or type here instead", dim); return }
+    match a.mode {
+        .Ask { label, input, purpose } => {
+            let x = put(mut g, r, 1, 0, "$label ", hotfoot.theme.bold(pal.pink, bg))
+            let room = if purpose is .Search(_) && a.search.text.len() > 0 { Rect { x: r.x, y: r.y, w: put_right(mut g, r, 0, search_count(a), dim), h: r.h } } else { r }
+            paint_input(mut g, room, x, 0, input, bg, pal, purpose is .Commit { .. } | .Reword(_) | .Split { .. })
+            return
+        }
+        .Confirm { .. } => { let _ = put(mut g, r, 1, 0, "y yes   n no", hotfoot.theme.bold(pal.bright, bg)); return }
+        .Menu { choices, menu, .. } => {
+            let first = if hotfoot.app.usual(choices, menu) is .Some(key) { "enter does ${std.text.from_scalar(key.to_u32())}   " } else { "" }
+            let _ = put(mut g, r, 1, 0, "${first}any other key closes this", dim)
+            return
+        }
+        .Pick { .. } => { let _ = put(mut g, r, 1, 0, if a.no_popup.len() > 0 { a.no_popup.clone() } else { whole_hints("enter accept   \u{2191}\u{2193} choose   type to filter   esc cancel", std.u64.saturating_sub(r.w, 2)) }, dim); return }
+        .Carry { .. } => { let _ = put(mut g, r, 1, 0, whole_hints("j k move it   enter put it here   esc leave it", std.u64.saturating_sub(r.w, 2)), dim); return }
+        .Edit { .. } => { let _ = put(mut g, r, 1, 0, "enter save   esc cancel", dim); return }
+        .Help => { let _ = put(mut g, r, 1, 0, "j k scroll   any other key closes help", dim); return }
+        .Browse => (),
+    }
+    if a.waits_for_key { let _ = put(mut g, r, 1, 0, "waiting for your signing key\u{2026}", hotfoot.theme.bold(pal.pink, bg)); return }
+    if a.busy is .Some(t) { let _ = put(mut g, r, 1, 0, "${t.name()}\u{2026}", hotfoot.theme.bold(pal.cyan, bg)); return }
+    if a.message.len() > 0 {
+        let next = a.nudge()
+        let wide = ui.tokens.str_width_with(next, .Unicode)
+        // A long reason makes way for the key that leads to it.
+        let room = if a.failed && next.len() > 0 && r.w > wide + 24 { Rect { x: r.x, y: r.y, w: r.w - wide - 4, h: r.h } } else { r }
+        let x = put(mut g, room, 1, 0, a.message, hotfoot.theme.bold(if a.failed { pal.red } else { pal.green }, bg)) + 3
+        if next.len() > 0 && x + 2 < r.w {
+            let shown = whole_hints(next, r.w - x - 1)
+            if x + ui.tokens.str_width_with(shown, .Unicode) < r.w { let _ = put(mut g, r, x, 0, shown, dim) }
+        }
+        return
+    }
+    let sought = a.sought(pane)
+    if sought.len() > 0 {
+        let x = put(mut g, r, 1, 0, "$sought ", hotfoot.theme.bold(pal.pink, bg))
+        let _ = put(mut g, r, x, 0, whole_hints("${search_count(a)}   n N next and previous   esc done", std.u64.saturating_sub(r.w, x + 1)), dim)
+        return
+    }
+    let _ = put(mut g, r, 1, 0, whole_hints(hints(a, pane), std.u64.saturating_sub(r.w, 2)), dim)
+}
+
+priv fn search_count(a: hotfoot.app.App) -> str {
+    let (at, of) = a.search_place()
+    if of == 0 { "no match" } else if at == 0 { counted_matches(of) } else { "$at of $of" }
+}
+
+priv fn counted_matches(n: u64) -> str { if n == 1 { "1 match" } else { "$n matches" } }
+
+/// As many hints as fit in `width`, without a part of one. The last says where the rest are.
+pub fn whole_hints(text: str, width: u64) -> str {
+    let all = text.split("   ")
+    let n = all.len()
+    while n > 1 {
+        let shown = all[0..n - 1].to_vec()
+        shown.push(all[all.len() - 1].clone())
+        let line = std.text.join(shown, "   ")
+        if ui.tokens.str_width_with(line, .Unicode) <= width { return line }
+        n -= 1
+    }
+    all[all.len() - 1].clone()
+}
+
+/// The keys that fit what is selected.
+pub fn hints(a: hotfoot.app.App, pane: hotfoot.app.Pane) -> str {
+    if a.selected() is .Some(.File(i)) && a.repo.files[i].area == .Conflicted {
+        if a.clash_text.len() == 0 { return "space stage it   e editor   d bring the conflicts back   m continue or abort   ? help" }
+        if pane == .Changes { return "tab choose a side   e editor   m continue or abort   ? help" }
+        return if a.marked.len() > 0 { "space take what is marked   x mark more   esc clear" } else { "space take this side   x mark both   n other side   i edit   ? help" }
+    }
+    if a.repo.operation != .None { return if a.clashing() == 0 { "m continue: nothing is left to resolve   ? help" } else { "m continue or abort   e editor   ? help" } }
+    let commit = a.selected() is .Some(.Commit(_))
+    if a.place_to_open(pane) is .Some(p) { return "e open ${p.path}:${p.line}   j k read on   ? help" }
+    if pane == .Diff {
+        let act = if commit { "space move" } else { "space stage" }
+        if a.mark is .Some(_) { return "$act these lines   x mark them   j k extend   esc cancel" }
+        if a.marked.len() > 0 { return "$act what is marked   x mark more   esc clear" }
+        if a.selected() is .Some(.Pull) { return "enter/l check log   m merge\u{2026}   o browser   tab back   ? help" }
+        if commit { return "space move change to its own commit   x mark several   n next   ? help" }
+        return "space stage change   v lines   x mark   n next   i edit   e editor   ? help"
+    }
+    match a.selected() ?? hotfoot.app.Entry.Pull {
+        .File(_) => if hotfoot.app.has_staged(a) { "space stage   c commit   d discard   P push   t push to\u{2026}   ? help" } else { "space stage   c commit all   d discard   P push   t push to\u{2026}   ? help" },
+        .Dir(_) => "enter fold   space stage all of it   ` one list   c commit   ? help",
+        .Stashes => if a.stashes_open { "enter fold   Z stash   ? help" } else { "enter list them   Z stash   ? help" },
+        .Stash(_) => "space pop/apply/drop   d drop   tab read   ? help",
+        .Commit(i) => if a.belongs(a.repo.commits[i].hash) > 0 { "A add the staged lines, last changed here   r reword   f fold   space move   w more\u{2026}   ? help" } else if a.repo.commits[i].ahead { "r reword   f fold   space move   A add staged   w more\u{2026}   z undo   ? help" } else { "tab read   f fetch   p pull   b branches and PRs   ? help" },
+        .Branch(_) => "enter switch to it   s stack   u restack   ? help",
+        .Pull => "tab read   m merge\u{2026}   o browser   P push   b branches and PRs   ? help",
+    }
+}
+
+const HELP: [(str, str); 48] = [
+    ("", "Anywhere"),
+    ("c", "commit what is staged, or everything"),
+    ("S", "sign every unsigned commit on this branch"),
+    ("a", "stage everything, or unstage everything"),
+    ("e", "open in your editor"),
+    ("z", "undo the last commit, rebase or other rewrite"),
+    ("Z", "stash uncommitted changes"),
+    ("/", "search this pane; n N next, previous; esc ends it"),
+    ("p P", "pull, push"),
+    ("u", "update: fetch main and rebase onto it"),
+    ("t", "push elsewhere: a branch, one commit, my fork"),
+    ("b", "switch branch, check out a PR, open a worktree"),
+    ("-", "go back to the last branch"),
+    ("o", "open the pull request, or make one"),
+    ("m", "merge or queue it, or continue a rebase"),
+    ("s", "stack: add, restack, push, sync"),
+    ("R", "fetch, and read everything again"),
+    ("J K", "scroll the diff"),
+    ("tab", "switch pane"),
+    ("q", "close"),
+    ("", "Files"),
+    ("space", "stage or unstage the file or folder"),
+    ("`", "show files in folders, or in one list"),
+    ("d", "discard the file's changes"),
+    ("enter", "open the diff, or fold the folder"),
+    ("", "Commits"),
+    ("r", "reword"),
+    ("f", "fold into the one under it; elsewhere, fetch"),
+    ("A", "add what is staged to it, or to the last one"),
+    ("", "A green A is beside commits that last changed the staged lines"),
+    ("space", "pick up; j k move it, space puts it down"),
+    ("U", "uncommit it and what is above, kept staged"),
+    ("d", "drop"),
+    ("w", "all of these, author, other branches"),
+    ("", "Diff"),
+    ("space", "stage or unstage the change, or take a side"),
+    ("", "In a commit, space moves it to a commit of its own"),
+    ("v", "select lines, for space to take only those"),
+    ("x", "mark several changes, for space to take them all"),
+    ("i", "edit the line"),
+    ("o", "add a line below"),
+    ("n N", "next or previous change"),
+    ("} {", "next or previous file in a multi-file diff"),
+    ("", "Colours of commits"),
+    ("", "Bright: not pushed yet"),
+    ("", "Yellow: not signed"),
+    ("", "Red: its signature is bad"),
+    ("", "A dot: it came while you were away"),
+]
+
+/// The space for the keys, and beside a column.
+const KEYS: u64 = 7
+const GAP: u64 = 3
+
+/// The help in columns that are as wide as its longest line, as many as fit. The rest is a scroll away.
+priv fn paint_help(mut g: terminal.Grid, r: Rect, mut a: hotfoot.app.App, pal: hotfoot.theme.Palette) {
+    let bg = pal.bg
+    let widest: u64 = 0
+    for (_, what) in HELP { widest = std.num.max<u64>(widest, ui.tokens.str_width_with(what, .Unicode)) }
+    let room = std.u64.saturating_sub(r.w, 1)
+    let column = std.num.min<u64>(KEYS + widest + GAP, room)
+    let text = std.num.max<u64>(std.u64.saturating_sub(column, KEYS + GAP), 1)
+    let rows: Vec<(str, str)> = []
+    for (keys, what) in HELP {
+        if keys.len() == 0 {
+            if rows.len() > 0 { rows.push(("", "")) }
+            for line in wrap(what, std.u64.saturating_sub(column, GAP)) { rows.push(("", line.clone())) }
+            continue
+        }
+        let lines = wrap(what, text)
+        for i in 0..lines.len() { rows.push((if i == 0 { keys.clone() } else { " " }, lines[i].clone())) }
+    }
+    let tall = std.num.max<u64>(std.u64.saturating_sub(r.h, 1), 1)
+    let columns = std.num.max<u64>(room / std.num.max<u64>(column, 1), 1)
+    a.help_top = std.num.min<u64>(a.help_top, std.u64.saturating_sub(rows.len(), tall * columns))
+    for i in a.help_top..std.num.min<u64>(rows.len(), a.help_top + tall * columns) {
+        let at = i - a.help_top
+        let x = 1 + at / tall * column
+        let y = 1 + at % tall
+        let (keys, what) = rows[i].clone()
+        if keys.len() == 0 {
+            let _ = put(mut g, r, x, y, what, hotfoot.theme.bold(pal.muted, bg))
+        } else {
+            let _ = put(mut g, r, x, y, keys, hotfoot.theme.bold(pal.pink, bg))
+            let _ = put(mut g, r, x + KEYS, y, what, hotfoot.theme.style(pal.fg, bg))
+        }
+    }
+}

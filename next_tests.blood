@@ -1,0 +1,215 @@
+/// Messages that are kept, reasons and places in output, next steps, and what a question changes.
+namespace hotfoot.next_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.press(mut a, keys)? }
+
+priv fn escape(mut a: hotfoot.app.App) needs { std.sys.Host } { let _ = a.key(.Changes, terminal.KEY_ESCAPE, 0) }
+
+priv fn asked(a: hotfoot.app.App) -> str { if a.mode is .Ask { input, .. } { input.text.clone() } else { "(no question)" } }
+
+/// Makes `hook` of the repository say `said` and fail, or takes it away.
+priv fn hook(work: str, name: str, said: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let file = "$work/.git/refusing/$name"
+    std.sys.Fs.make_dir_all("$work/.git/refusing")?
+    std.sys.write_text(file, "#!/bin/sh\nprintf '$said\\n' >&2\nexit 1\n")?
+    let _ = std.sys.Process.run_status(hotfoot.repo.program(work, ["/bin/chmod", "+x", file]))?
+    let _ = git(work, ["config", "core.hooksPath", "$work/.git/refusing"])
+}
+
+test "a commit message outlasts esc, a hook that refuses it and a restart, and is gone once it is committed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("$work/a.txt", "x\n")?
+        a.refresh()
+        press(mut a, "chalf a thou")?
+        escape(mut a)
+        press(mut a, "c")?
+        assert asked(a) == "half a thou"
+        hook(work, "pre-commit", "lint found something")?
+        press(mut a, "ght\n")?
+        assert a.failed && a.message == "Commit failed: lint found something"
+        let again = hotfoot.app.App.new(work)
+        again.refresh()
+        press(mut again, "c")?
+        assert asked(again) == "half a thought"
+        let _ = git(work, ["config", "core.hooksPath", "/dev/null"])
+        press(mut again, "\n")?
+        assert !again.failed && git(work, ["log", "-1", "--format=%s"]) == "half a thought"
+        std.sys.write_text("$work/a.txt", "y\n")?
+        again.refresh()
+        press(mut again, "c")?
+        assert asked(again) == ""
+    }
+}
+
+test "a new subject is kept for its own commit only, and an emptied message is forgotten" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.commit("${t.path()}/work", "two.txt", "2\n", "two")?
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "two")
+        press(mut a, "r!!")?
+        escape(mut a)
+        hotfoot.history_tests.select(mut a, "feat one")
+        press(mut a, "r")?
+        assert asked(a) == "feat one"
+        escape(mut a)
+        hotfoot.history_tests.select(mut a, "two")
+        press(mut a, "r")?
+        assert asked(a) == "two!!"
+        let _ = a.key(.Changes, 'u', terminal.MOD_CTRL)
+        escape(mut a)
+        press(mut a, "r")?
+        assert asked(a) == "two"
+    }
+}
+
+test "the reason is the line that tells it, without what git says around it" {
+    assert hotfoot.app.reason("Running checks\n> app@1.0 lint\nsrc/a.ts: error: no semicolon\nerror: failed to push some refs to 'x'") == "src/a.ts: error: no semicolon"
+    assert hotfoot.app.reason("To github.com:o/r\n ! [rejected]  feat -> feat (fetch first)\nhint: Updates were rejected") == "[rejected]  feat -> feat (fetch first)"
+    assert hotfoot.app.reason("remote: error: GH006: Protected branch update failed\n") == "GH006: Protected branch update failed"
+    assert hotfoot.app.reason("just this\n\n") == "just this"
+    assert hotfoot.app.reason("\n") == ""
+    assert hotfoot.app.plain("\x1b[31mred\x1b[0m\r\nx") == "red\nx"
+}
+
+test "a place is a path with a line, in the forms that compilers and linters use" {
+    assert hotfoot.app.place_in("src/a.ts:12:5") == .Some(("src/a.ts", 12u64))
+    assert hotfoot.app.place_in("(src/a.ts:12)") == .Some(("src/a.ts", 12u64))
+    assert hotfoot.app.place_in("'src/a.ts(3,1):") == .Some(("src/a.ts", 3u64))
+    for no in ["src/a.ts", "http://x.dev", ":4", "a:b"] { assert hotfoot.app.place_in(no) is .None }
+}
+
+test "e opens the files that a refused push names, and the footer says the first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        press(mut a, "P\n")?
+        hotfoot.history_tests.commit(work, "b.txt", "b\n", "b")?
+        a.refresh()
+        hook(work, "pre-push", "lint failed at 12:30\\na.txt:2 is wrong\\n$work/b.txt\\n  1:7  error  no b\\nnowhere.txt:4 is not here")?
+        press(mut a, "P")?
+        assert a.failed && a.message == "Push failed: lint failed at 12:30"
+        let named: Vec<str> = []
+        for p in a.places { named.push("${p.row} ${p.path}:${p.line}") }
+        assert named == ["1 a.txt:2", "3 b.txt:1"]
+        assert a.nudge() == "e open a.txt:2"
+        assert a.key(.Changes, 'e', 0) is .Open { path, line } && path == "a.txt" && line == 2
+        a.diff_cursor = a.places[1].row
+        assert a.key(.Diff, 'e', 0) is .Open { path, line } && path == "b.txt" && line == 1
+        let _ = a.key(.Changes, 'j', 0)
+        a.catch_up()
+        assert !a.is_holding() && a.place_to_open(.Changes) is .None
+    }
+}
+
+test "a log of GitHub Actions is shown without what begins each of its lines" {
+    assert hotfoot.app.log_lines("unit\tTest\t2026-01-01T00:00:00.1Z one\nunit\tTest\t2026-01-01T00:00:00.2Z   two\nunit\tPost\tthree") == "unit / Test\none\n  two\n\nunit / Post\nthree"
+    assert hotfoot.app.log_lines("plain\nlines") == "plain\nlines"
+}
+
+test "after a commit, a push and a fetch the footer says what is likely next" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("$work/a.txt", "x\n")?
+        a.refresh()
+        press(mut a, "cfix: a thing\n")?
+        assert a.message == "Committed \"fix: a thing\"" && a.nudge() == "P push   z undo"
+        press(mut a, "P\n")?
+        assert a.nudge() == ""
+        let _ = a.wants(.PullRequest)
+        while a.asked_pull != "feat" { let _ = a.finished(.PullRequest, false, "", "no pull requests found") }
+        assert a.nudge() == "o open a pull request"
+        press(mut a, "k")?
+        assert a.nudge() == ""
+        hotfoot.history_tests.elsewhere(t.path(), "main", "theirs.txt", "x\n")?
+        press(mut a, "R")?
+        assert a.nudge() == "u rebase onto origin/main"
+    }
+}
+
+test "remotes that aren't on GitHub are no reason to complain" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = a.finished(.PullRequest, false, "", "none of the git remotes configured for this repository point to a known GitHub host.")
+        assert a.message == "" && a.off_github && a.wants(.PullRequest) is .None
+        assert a.key(.Changes, 'o', 0) is .None && a.message == "None of the remotes here is on GitHub"
+    }
+}
+
+test "an undo names what it undoes, fades what goes and says what comes back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("$work/a.txt", "x\n")?
+        a.refresh()
+        press(mut a, "cfix: a thing\nz")?
+        assert hotfoot.history_tests.question(a).starts_with("Undo: Committed \"fix: a thing\"? feat goes back to ")
+        let (new, old) = (a.repo.commits[0].hash.clone(), a.repo.commits[1].hash.clone())
+        assert a.faded(new) == .Some(0) && a.faded(old) is .None
+        assert a.tick(a.read_at + 1) && a.tick(a.read_at + 125_000_001)
+        assert a.faded(new) == .Some(500)
+        assert !a.tick(a.read_at + 1_000_000_000) && a.faded(new) == .Some(1000)
+        press(mut a, "n")?
+        assert a.faded(new) is .None
+
+        hotfoot.history_tests.select(mut a, "feat one")
+        press(mut a, "d")?
+        assert a.faded(old) is .Some(_) && a.faded(new) is .None
+        press(mut a, "yz")?
+        assert hotfoot.history_tests.question(a).ends_with("\"feat one\" comes back.") && a.fading.len() == 0
+    }
+}
+
+test "the end of a subject that is too long changes colour" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("${t.path()}/work/a.txt", "x\n")?
+        a.refresh()
+        press(mut a, "c${std.text.repeat("e", 80)}")?
+        let g = terminal.new_grid(120, 10)
+        hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+        let pal = a.palette()
+        let inks: Vec<u64> = [0, 0, 0]
+        for x in 0..120u64 {
+            if terminal.cell_text(g, x, 9) != "e" { continue }
+            let ink = terminal.cell_style(g, x, 9).fg
+            if ink == pal.bright { inks[0] += 1 } else if ink == pal.yellow { inks[1] += 1 } else if ink == pal.red { inks[2] += 1 }
+        }
+        assert inks == [50, 22, 8]
+    }
+}
+
+test "no second message is asked for while a commit is under way, whose success would forget it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("${a.repo.root}/a.txt", "changed\n")?
+        a.refresh()
+        press(mut a, "cfirst message")?
+        let pending = a.key(.Changes, terminal.KEY_ENTER, 0)
+        press(mut a, "c")?
+        assert a.mode is .Browse && a.message == "Wait for the commit to finish"
+        hotfoot.history_tests.drive(mut a, move pending)?
+        assert git(a.repo.root, ["log", "-1", "--format=%s"]) == "first message"
+    }
+}

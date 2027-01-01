@@ -1,0 +1,79 @@
+/// A list to choose from by typing part of a name, and menus with a key for each choice.
+namespace hotfoot.pick
+
+pub struct Item {
+    pub value: str
+    pub detail: str = ""
+}
+
+pub struct Picker {
+    pub title: str
+    pub items: Vec<Item> = []
+    pub input: hotfoot.input.Input = hotfoot.input.Input {}
+    pub cursor: u64 = 0
+    /// What choosing a name that isn't listed does, such as `new branch`. Empty when it isn't allowed.
+    pub otherwise: str = ""
+    /// Whether such a name can have spaces.
+    pub spaced: bool = false
+}
+
+pub struct Choice {
+    pub key: u8
+    pub label: str
+}
+
+pub enum Outcome { Open, Cancel, Chosen { value: str, listed: bool } }
+
+/// Whether `name` has every word of `typed` in it, in any case.
+pub fn matches(name: str, typed: str) -> bool {
+    let low = std.text.lower(name)
+    for word in std.text.lower(typed).split(" ") {
+        if word.len() > 0 && !low.contains(word) { return false }
+    }
+    true
+}
+
+/// The items to show, as indexes. One that is exactly what was typed comes first.
+pub fn Picker.shown(p: Picker) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let typed = p.input.text.trim().clone()
+    for i in 0..p.items.len() { if p.items[i].value == typed { out.push(i) } }
+    for i in 0..p.items.len() {
+        if p.items[i].value != typed && matches(p.items[i].value, typed) { out.push(i) }
+    }
+    out
+}
+
+/// The name typed, when it can be used and isn't in the list.
+pub fn Picker.new_name(p: Picker) -> Option<str> {
+    let typed = p.input.text.trim().clone()
+    if p.otherwise.len() == 0 || typed.len() == 0 || (typed.contains(" ") && !p.spaced) { return .None }
+    for i in p.items { if i.value == typed { return .None } }
+    .Some(typed)
+}
+
+pub fn Picker.key(mut p: Picker, code: u32, mods: u8) -> Outcome {
+    let shown = p.shown()
+    let count = shown.len() + if p.new_name() is .Some(_) { 1u64 } else { 0u64 }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_DOWN || (ctrl && code == 'n') {
+        if p.cursor + 1 < count { p.cursor += 1 }
+        return .Open
+    }
+    if code == terminal.KEY_UP || (ctrl && code == 'p') {
+        if p.cursor > 0 { p.cursor -= 1 }
+        return .Open
+    }
+    let was = p.input.text.clone()
+    match p.input.key(code, mods) {
+        .Editing => { if p.input.text != was { p.cursor = 0 }; .Open }
+        .Cancel => .Cancel,
+        .Submit => if p.cursor < shown.len() {
+            .Chosen { value: p.items[shown[p.cursor]].value.clone(), listed: true }
+        } else if p.new_name() is .Some(name) {
+            .Chosen { value: name, listed: false }
+        } else {
+            .Open
+        },
+    }
+}

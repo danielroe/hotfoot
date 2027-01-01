@@ -1,0 +1,48 @@
+/// Turns what a terminal sends into calls on an `App`.
+namespace hotfoot.events
+
+/// Which part of the screen a cell belongs to.
+@derive(Copy)
+pub enum Layout {
+    One(hotfoot.app.Pane)
+    /// Both panes, with the line between them at this column.
+    Both(u64)
+}
+
+/// Handles one event for `pane` and answers what the host has to do.
+pub fn dispatch(mut a: hotfoot.app.App, pane: hotfoot.app.Pane, layout: Layout, ev: terminal.Event, rx: [u8]) -> hotfoot.app.Effect
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    match ev {
+        .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { return a.key(pane, code, mods) },
+        .Paste { span } => a.paste(std.text.from_utf8_lossy(rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()])),
+        .Mouse { kind, button, col, row, .. } => {
+            let hit = match layout {
+                .One(p) => p,
+                .Both(split) => if col.to_u64() < split { hotfoot.app.Pane.Changes } else { hotfoot.app.Pane.Diff },
+            }
+            if a.mode is .Help {
+                if kind == terminal.MOUSE_SCROLL_DOWN { a.help_key('j') } else if kind == terminal.MOUSE_SCROLL_UP { a.help_key('k') }
+                return .None
+            }
+            if !(a.mode is .Browse) { return .None }
+            if hit == .Diff { a.catch_up() }
+            if kind == terminal.MOUSE_SCROLL_DOWN || kind == terminal.MOUSE_SCROLL_UP {
+                let by: i64 = if kind == terminal.MOUSE_SCROLL_DOWN { 1 } else { -1 }
+                if hit == .Changes { a.move_by(by) } else { a.scroll_diff(by * 3) }
+            } else if kind == terminal.MOUSE_PRESS && button == 0 {
+                if hit == .Changes {
+                    if hotfoot.view.entry_at(a, row.to_u64()) is .Some(e) {
+                        if e == a.cursor && a.entries[e] is .Dir(i) { a.fold(i) } else { a.select(e) }
+                    }
+                } else if hotfoot.view.diff_row_at(a, row.to_u64()) is .Some(i) {
+                    a.diff_cursor = i
+                    a.rev += 1
+                }
+                if hit != pane { return .Focus(hit) }
+            }
+        }
+        _ => (),
+    }
+    .None
+}

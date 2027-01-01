@@ -1,0 +1,60 @@
+/// What is drawn, read back from the screen.
+namespace hotfoot.view_tests
+
+priv fn row(g: terminal.Grid, y: u64) -> str {
+    let out = ""
+    for x in 0..g.cols { out.push(terminal.cell_text(g, x, y)) }
+    out
+}
+
+priv fn screen(mut a: hotfoot.app.App, w: u64, h: u64, pane: hotfoot.app.Pane) -> str {
+    let g = terminal.new_grid(w, h)
+    hotfoot.view.paint_pane(mut g, mut a, pane, true)
+    let out: Vec<str> = []
+    for y in 0..h { out.push(row(g, y)) }
+    std.text.join(out, "\n")
+}
+
+test "every line of the help can be read in full, however small the pane is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        for (w, h) in [(40u64, 12u64), (70, 30), (100, 40), (150, 24), (200, 60)] {
+            let _ = a.key(.Changes, '?', 0)
+            let seen = ""
+            for _ in 0..90 {
+                seen = "$seen\n${screen(mut a, w, h, .Diff)}"
+                let _ = a.key(.Changes, 'j', 0)
+            }
+            for (_, what) in hotfoot.view.HELP {
+                for word in what.split(" ") { assert seen.contains(word) }
+                if w >= 70 { assert seen.contains(what) }
+            }
+            assert !seen.contains("\u{2026} ") || w < 70
+            let _ = a.key(.Changes, 'x', 0)
+            assert a.mode is .Browse
+        }
+    }
+}
+
+test "what is done over the network is beside the branch, even one with a long name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        assert !screen(mut a, 60, 20, .Changes).contains("pushing")
+        a.busy = .Some(.Push)
+        assert a.tick(a.read_at + 1)
+        assert screen(mut a, 60, 20, .Changes).split("\n")[0].contains("pushing")
+        let _ = hotfoot.history_tests.git(work, ["branch", "-m", std.text.repeat("long-", 20)])
+        a.refresh()
+        assert screen(mut a, 60, 20, .Changes).split("\n")[0].contains("pushing")
+        a.repo.motion = false
+        assert !a.tick(a.read_at + 1)
+        assert screen(mut a, 60, 20, .Changes).split("\n")[0].contains("pushing")
+        a.busy = .Some(.Commit)
+        assert !a.tick(a.read_at + 1)
+    }
+}

@@ -1,0 +1,117 @@
+/// Commands that can take a while, such as ones that wait for a signature or the network.
+/// They run beside the event loop, which asks for the finished ones.
+namespace hotfoot.jobs
+
+const FETCH_NS: u64 = 120_000_000_000
+const LOOK_UP_NS: u64 = 20_000_000_000
+const JOB_NS: u64 = 25_000_000
+const SHOW_NS: u64 = 1_000_000
+const DRAIN_NS: u64 = 1_000_000
+const DRAIN_SHOW_NS: u64 = 3_000_000
+/// How long a diff can take before the next one no longer waits for it.
+pub const SLOW_NS: u64 = 150_000_000
+
+/// Tasks that nobody asked for, so they run beside the others and fail without a word.
+pub const BACKGROUND: [hotfoot.app.Task; 11] = [.Show, .Past, .Popup, .Poll, .Belong, .MergeTree, .Verify, .PullRequest, .Merging, .PullList, .StackView]
+
+pub linear struct Job {
+    child: std.sys.IoChild
+    app: u64
+    task: hotfoot.app.Task
+    since: u64
+}
+
+pub struct Finished {
+    pub app: u64
+    pub task: hotfoot.app.Task
+    pub ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Starts `cmd` for the app numbered `app`, or answers why it did not start.
+pub fn start(mut jobs: Vec<Job>, app: u64, task: hotfoot.app.Task, cmd: std.sys.Command) -> Option<Finished>
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let limited = cmd.clone()
+    if task == .Fetch { limited.timeout_ns = FETCH_NS }
+    if task is .PullRequest | .Merging | .PullList | .StackView | .Show | .MergeTree | .Poll | .Belong { limited.timeout_ns = LOOK_UP_NS }
+    try {
+        let child = std.sys.spawn_io(limited, options)?
+        jobs.push_linear(Job { child, app, task, since: std.sys.Clock.now() })
+        .None
+    } catch {
+        e => .Some(Finished { app, task, ok: false, stdout: "", stderr: "could not run ${cmd.program}: ${e.kind}" }),
+    }
+}
+
+pub fn has(jobs: Vec<Job>, app: u64, task: hotfoot.app.Task) -> bool {
+    for i in 0..jobs.len() { if jobs[i].app == app && jobs[i].task == task { return true } }
+    false
+}
+
+/// How long to sleep before asking for finished jobs again, or `None` without any.
+pub fn patience(jobs: Vec<Job>) -> Option<u64> {
+    if jobs.len() == 0 { return .None }
+    for i in 0..jobs.len() { if jobs[i].task == .Show { return .Some(SHOW_NS) } }
+    .Some(JOB_NS)
+}
+
+/// Takes every finished job out of `jobs` in one pass.
+pub fn take_finished(mut jobs: Vec<Job>) -> Vec<Finished> needs { std.sys.Process } {
+    let out: Vec<Finished> = []
+    let i: u64 = 0
+    while i < jobs.len() {
+        if !ended(mut jobs[i]) { i += 1; continue }
+        let .Ok(job) = try jobs.swap_remove(i) else { break }
+        let Job { child, app, task, .. } = job
+        out.push(try {
+            let res = std.sys.IoChild.close(move child)?
+            let ok = res.status is .Code { code } && code == 0
+            Finished { app, task, ok, stdout: res.stdout.clone(), stderr: res.stderr.clone() }
+        } catch {
+            e => Finished { app, task, ok: false, stdout: "", stderr: "lost the command: ${e.kind}" },
+        })
+    }
+    out
+}
+
+/// Reads what the child has written, so that it never waits for room in a pipe. A wait that is over
+/// before it starts reads nothing.
+priv fn ended(mut job: Job) -> bool {
+    (try job.child.wait_within(if job.task == .Show { DRAIN_SHOW_NS } else { DRAIN_NS })) is .Ok(.Some(_)) | .Err(_)
+}
+
+/// Kills the popup of the app numbered `app`. Rex closes a popup when its command ends.
+pub fn close_popup(mut jobs: Vec<Job>, app: u64) needs { std.sys.Process } {
+    stop(mut jobs, app, .Popup, 0xffff_ffff_ffff_ffff)
+}
+
+/// Kills a diff that has taken long, for an app whose selection has moved on.
+pub fn drop_slow(mut jobs: Vec<Job>, app: u64) needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < SLOW_NS { return }
+    stop(mut jobs, app, .Show, now - SLOW_NS)
+}
+
+/// Kills the jobs of one task that started by `since`.
+priv fn stop(mut jobs: Vec<Job>, app: u64, task: hotfoot.app.Task, since: u64) needs { std.sys.Process } {
+    let i: u64 = 0
+    while i < jobs.len() {
+        if jobs[i].app != app || jobs[i].task != task || jobs[i].since > since { i += 1; continue }
+        let .Ok(job) = try jobs.swap_remove(i) else { return }
+        let Job { child, .. } = job
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Kills whatever still runs.
+pub fn abandon(move jobs: Vec<Job>) needs { std.sys.Process } {
+    jobs.drain_with { move job =>
+        let Job { child, .. } = job
+        std.sys.IoChild.abort(move child)
+    }
+}

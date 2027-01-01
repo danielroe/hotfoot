@@ -1,0 +1,90 @@
+/// Edits the todo list of an interactive rebase. git runs `hotfoot edit-todo` as its sequence editor.
+namespace hotfoot.todo
+
+@derive(Copy, Eq, Show)
+pub enum Change { Drop, Fold, Over, Into, Reword, Open, Author, Authors }
+
+const CHANGES: [Change; 8] = [.Drop, .Fold, .Over, .Into, .Reword, .Open, .Author, .Authors]
+
+pub fn Change.word(c: Change) -> str {
+    match c {
+        .Drop => "drop", .Fold => "fold", .Over => "over", .Into => "into",
+        .Reword => "reword", .Open => "open", .Author => "author", .Authors => "authors",
+    }
+}
+
+pub fn named(word: str) -> Option<Change> {
+    for c in CHANGES { if c.word() == word { return .Some(c) } }
+    .None
+}
+
+priv fn is_pick(line: str) -> bool { line.starts_with("pick ") }
+
+/// `text` with `change` made to the commit `hash`, or `None` when the list doesn't allow it.
+/// `detail` is the file that holds a new commit message, the new author, or the commit that this one
+/// goes on top of, empty for the start of the list. `Into` puts it before the lines that move other
+/// branches to that commit, so that they have it too, and `Over` after them.
+pub fn edit(text: str, change: Change, hash: str, detail: str) -> Option<str> {
+    let lines = text.split("\n")
+    let at: Option<u64> = .None
+    for i in 0..lines.len() {
+        if !is_pick(lines[i]) { continue }
+        let f = lines[i].splitn(" ", 3)
+        if f.len() > 1 && f[1].len() >= 4 && hash.starts_with(f[1]) { at = .Some(i) }
+    }
+    let .Some(i) = at else { return .None }
+    match change {
+        .Drop => lines[i] = "drop ${lines[i][5..]}",
+        .Fold => {
+            if lines[0..i].find_index({ l => is_pick(l) }) is .None { return .None }
+            lines[i] = "fixup ${lines[i][5..]}"
+        }
+        .Over | .Into => {
+            let line = lines[i].clone()
+            if (try lines.remove(i)) is .Err(_) { return .None }
+            let to: u64 = 0
+            if detail.len() > 0 {
+                let .Some(k) = lines.find_index({ l =>
+                    if !is_pick(l) { return false }
+                    let f = l.splitn(" ", 3)
+                    f.len() > 1 && f[1].len() >= 4 && detail.starts_with(f[1])
+                }) else { return .None }
+                to = k + 1
+            }
+            if change == .Over {
+                // git leaves an empty line after each of them, and a comment for a branch that is
+                // checked out elsewhere.
+                for k in to..lines.len() {
+                    if lines[k].starts_with("update-ref ") { to = k + 1 } else if lines[k].len() > 0 && !lines[k].starts_with("#") { break }
+                }
+            }
+            if (try lines.insert(to, line)) is .Err(_) { return .None }
+        }
+        .Reword => lines[i] = "${lines[i]}\nexec git commit --amend --quiet --allow-empty --file=${quote(detail)}",
+        .Open => lines[i] = "reword ${lines[i][5..]}",
+        .Author => lines[i] = "${lines[i]}\n${set_author(detail)}",
+        .Authors => for k in i..lines.len() { if is_pick(lines[k]) { lines[k] = "${lines[k]}\n${set_author(detail)}" } },
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// The files and the message stay the same, so the hooks that check them have nothing to do.
+priv fn set_author(author: str) -> str {
+    "exec git commit --amend --quiet --no-edit --no-verify --allow-empty --author=${quote(author)}"
+}
+
+/// `s` as one word of a shell command.
+pub fn quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// Runs `hotfoot edit-todo CHANGE HASH DETAIL FILE`.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 4 { std.sys.Stdio.eprintln("hotfoot: git runs edit-todo during a rebase"); return 2 }
+    let .Some(change) = named(args[0]) else { std.sys.Stdio.eprintln("hotfoot: unknown change ${args[0]}"); return 2 }
+    let text = try { std.sys.Fs.read_text(args[3])? } catch { _ => { std.sys.Stdio.eprintln("hotfoot: could not read ${args[3]}"); return 1 } }
+    let .Some(edited) = edit(text, change, args[1], args[2]) else {
+        std.sys.Stdio.eprintln("hotfoot: this rebase has no such commit to ${args[0]}")
+        return 1
+    }
+    if (try std.sys.write_text(args[3], edited)) is .Err(e) { std.sys.Stdio.eprintln("hotfoot: ${e.kind}"); return 1 }
+    0
+}

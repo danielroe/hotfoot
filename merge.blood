@@ -1,0 +1,203 @@
+/// Merging the pull request, or putting it in a merge queue. GitHub decides what is possible, and
+/// each command names the commit it is for, so that nothing newer than what is on screen goes in.
+namespace hotfoot.app
+
+const MERGE_QUERY: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed viewerDefaultMergeMethod viewerPermission pullRequest(number:$$number){id mergeStateStatus isInMergeQueue isMergeQueueEnabled viewerCanEnableAutoMerge autoMergeRequest{mergeMethod} mergeQueueEntry{position state} reviewThreads(first:100){nodes{isResolved}}}}}"
+const DEQUEUE: str = "mutation($$id:ID!){dequeuePullRequest(input:{id:$$id}){clientMutationId}}"
+
+@derive(std.Json)
+pub struct AutoMerge { @std.Json(rename: "mergeMethod") pub method: str = "" }
+
+@derive(std.Json)
+pub struct QueueEntry {
+    pub position: u64 = 0
+    pub state: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct ReviewThread {
+    @std.Json(rename: "isResolved") pub resolved: bool = false
+}
+
+@derive(std.Json)
+pub struct ReviewThreads {
+    pub nodes: Vec<ReviewThread> = []
+}
+
+@derive(std.Json)
+pub struct MergeState {
+    pub id: str = ""
+    @std.Json(rename: "mergeStateStatus") pub status: str = ""
+    @std.Json(rename: "isInMergeQueue") pub queued: bool = false
+    @std.Json(rename: "isMergeQueueEnabled") pub has_queue: bool = false
+    @std.Json(rename: "viewerCanEnableAutoMerge") pub can_wait: bool = false
+    @std.Json(rename: "autoMergeRequest") pub auto: Option<AutoMerge>
+    @std.Json(rename: "mergeQueueEntry") pub entry: Option<QueueEntry>
+    @std.Json(rename: "reviewThreads") pub threads: Option<ReviewThreads>
+}
+
+pub fn MergeState.unresolved_threads(s: MergeState) -> u64 {
+    let .Some(t) = s.threads else { return 0 }
+    let n: u64 = 0
+    for node in t.nodes { if !node.resolved { n += 1 } }
+    n
+}
+
+/// What the repository allows, and where the pull request is.
+@derive(std.Json)
+pub struct Merging {
+    @std.Json(rename: "squashMergeAllowed") pub squash: bool = false
+    @std.Json(rename: "mergeCommitAllowed") pub commit: bool = false
+    @std.Json(rename: "rebaseMergeAllowed") pub rebase: bool = false
+    @std.Json(rename: "viewerDefaultMergeMethod") pub usual: str = ""
+    @std.Json(rename: "viewerPermission") pub permission: Option<str>
+    @std.Json(rename: "pullRequest") pub pull: Option<MergeState>
+}
+
+@derive(std.Json)
+priv struct MergeData { repository: Option<Merging> }
+
+@derive(std.Json)
+priv struct MergeAnswer { data: Option<MergeData> }
+
+pub fn App.wants_merging(a: App) -> Effect {
+    if a.pull_request is .Some(p) && a.asked_pull == a.repo.branch && p.state == "OPEN" && a.merging_at < a.pull_at {
+        return .Run { task: .Merging, argv: ["gh", "api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-F", "number=${p.number}", "-f", "query=$MERGE_QUERY"] }
+    }
+    .None
+}
+
+/// Takes what GitHub said about merging. An answer can come with an error about a part of it.
+pub fn App.heard_merging(mut a: App, stdout: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    a.merging_at = std.sys.Clock.now()
+    let .Ok(said) = try std.json.decode<MergeAnswer>(stdout) else { return }
+    let .Some(data) = said.data else { return }
+    let .Some(found) = data.repository else { return }
+    let .Some(shown) = a.pull_request else { return }
+    let p = shown.clone()
+    p.merging = .Some(found)
+    a.pull_request = .Some(p)
+    a.rev += 1
+    if a.selected() is .Some(.Pull) && !a.is_holding() { a.show_again() }
+}
+
+pub fn PullRequest.merge_state(p: PullRequest) -> MergeState {
+    if p.merging is .Some(m) && m.pull is .Some(s) { s.clone() } else { MergeState { auto: .None, entry: .None, threads: .None } }
+}
+
+/// What keeps the pull request from going in now, or nothing.
+pub fn PullRequest.obstacle(p: PullRequest) -> str {
+    let failed = p.count(.Failed)
+    let running = p.count(.Running)
+    match p.merge_state().status {
+        "DIRTY" => "it conflicts with ${p.base}",
+        "BEHIND" => "it is behind ${p.base}",
+        "BLOCKED" => if p.review == .Some("CHANGES_REQUESTED") { "changes were requested" }
+            else if p.review == .Some("REVIEW_REQUIRED") { "it needs a review" }
+            else if failed > 0 { counted(failed, "check", "failed") }
+            else if p.waiting { "its checks are starting" }
+            else if running > 0 { counted(running, "check", "still running") }
+            else { "the rules of ${p.base} don't allow it yet" },
+        _ => "",
+    }
+}
+
+pub fn counted(n: u64, what: str, how: str) -> str { if n == 1 { "1 $what $how" } else { "$n ${what}s $how" } }
+
+/// The ways to merge that the repository allows: a key, the flag for `gh`, and a name. The one that
+/// was used last comes first.
+priv fn Merging.methods(m: Merging) -> Vec<(u8, str, str)> {
+    let out: Vec<(u8, str, str)> = []
+    for usual in [true, false] {
+        if m.squash && (m.usual == "SQUASH") == usual { out.push(('s', "--squash", "squash and merge")) }
+        if m.commit && (m.usual == "MERGE") == usual { out.push(('m', "--merge", "merge with a merge commit")) }
+        if m.rebase && (m.usual == "REBASE") == usual { out.push(('r', "--rebase", "rebase and merge")) }
+    }
+    out
+}
+
+pub fn App.ask_merge(mut a: App) {
+    let .Some(p) = a.pull_request else { a.complain("No pull request was found for ${a.repo.branch}"); return }
+    if a.asked_pull != a.repo.branch { a.complain("Still looking for the pull request"); return }
+    if p.state != "OPEN" { a.complain("#${p.number} is already ${std.text.lower(p.state)}"); return }
+    let .Some(m) = p.merging else { a.merging_at = 0; a.complain("Still asking GitHub how #${p.number} can be merged"); return }
+    let can = m.permission ?? ""
+    if can != "ADMIN" && can != "MAINTAIN" && can != "WRITE" { a.complain("You don't have the rights to merge #${p.number}"); return }
+    if a.stale { a.complain("GitHub has not caught up with your push yet: try again in a moment"); return }
+    let s = p.merge_state()
+    let why = p.obstacle()
+    let held = s.status == "BLOCKED" || s.status == "BEHIND"
+    let methods = m.methods()
+    let choices: Vec<hotfoot.pick.Choice> = []
+    if s.queued {
+        let place = if s.entry is .Some(e) && e.position > 0 { ", where it is number ${e.position}" } else { "" }
+        choices.push(choice('d', "take it out of the merge queue$place"))
+    } else if p.draft {
+        choices.push(choice('y', "mark it ready for review"))
+    } else {
+        if s.auto is .Some(_) { choices.push(choice('d', "stop it from merging when it is ready")) }
+        if s.status != "DIRTY" {
+            let waits = s.auto is .None && s.can_wait
+            if s.has_queue {
+                if s.auto is .None { choices.push(choice('q', if held { "add it to the merge queue when it is ready" } else { "add it to the merge queue" })) }
+            } else if !held || waits {
+                for (key, _, name) in methods { choices.push(choice(key, if held { "$name when it is ready" } else { name.clone() })) }
+            }
+            if can == "ADMIN" && (held || s.has_queue) && methods.len() > 0 {
+                choices.push(choice('!', "${methods[0].2} now, past the ${if s.has_queue { "queue and " } else { "" }}rules, as an admin"))
+            }
+        }
+    }
+    if choices.len() == 0 { a.complain("#${p.number} can't be merged: ${if why.len() > 0 { why } else { "the repository allows no way to" }}"); return }
+    a.mode = .Menu { title: "#${p.number} into ${p.base}${if why.len() > 0 && !s.queued { ": $why" } else { "" }}", choices, menu: .Merge }
+}
+
+/// What to know before merging, for the question that asks.
+priv fn App.merge_notes(a: App, p: PullRequest) -> str {
+    let notes: Vec<str> = []
+    if a.repo.to_push > 0 { notes.push(counted(a.repo.to_push, "commit", if a.repo.to_push == 1 { "here is not pushed" } else { "here are not pushed" })) }
+    if p.count(.Failed) > 0 { notes.push(counted(p.count(.Failed), "check", "failed")) }
+    if p.waiting { notes.push("checks for the last push are still starting") } else if p.count(.Running) > 0 { notes.push(counted(p.count(.Running), "check", "still running")) }
+    if notes.len() == 0 { "" } else { " (${std.text.join(notes, ", ")})" }
+}
+
+pub fn App.merge_action(mut a: App, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Some(p) = a.pull_request else { return .None }
+    let .Some(m) = p.merging else { return .None }
+    let s = p.merge_state()
+    let held = s.status == "BLOCKED" || s.status == "BEHIND"
+    let notes = a.merge_notes(p)
+    // Not `--delete-branch`, for which gh removes worktrees too.
+    let argv: Vec<str> = ["gh", "pr", "merge", "${p.number}", "--match-head-commit", p.head.clone()]
+    match key {
+        'd' => {
+            if s.queued { return a.begin([act(.Merge, ["gh", "api", "graphql", "-f", "id=${s.id}", "-f", "query=$DEQUEUE"])], "#${p.number} is out of the merge queue") }
+            return a.begin([act(.Merge, ["gh", "pr", "merge", "${p.number}", "--disable-auto"])], "#${p.number} no longer merges by itself")
+        }
+        'y' => a.ask("Mark #${p.number} ready, which asks its reviewers to look?", [act(.Merge, ["gh", "pr", "ready", "${p.number}"])], "#${p.number} is ready for review"),
+        'q' => a.ask("Add #${p.number} to the merge queue of ${p.base}$notes?", [act(.Merge, argv)], if held { "#${p.number} joins the merge queue when it is ready" } else { "#${p.number} is in the merge queue" }),
+        '!' => {
+            let (_, flag, name) = m.methods()[0].clone()
+            argv.push(flag)
+            argv.push("--admin")
+            a.ask("Go past the rules of ${p.base} and $name #${p.number} now$notes?", [act(.Merge, argv)], "Merged #${p.number} into ${p.base}")
+        }
+        _ => for (k, flag, name) in m.methods() {
+            if k != key { continue }
+            argv.push(flag.clone())
+            if held { argv.push("--auto") }
+            let when = if held { " when it is ready" } else { "" }
+            a.ask("${std.text.upper(name[0..1])}${name[1..]} #${p.number} into ${p.base}$when$notes?", [act(.Merge, argv)], if held { "#${p.number} merges when it is ready" } else { "Merged #${p.number} into ${p.base}" })
+            break
+        },
+    }
+    .None
+}
+
+/// Drops what GitHub said about merging, which a merge has changed.
+pub fn App.forget_merging(mut a: App) {
+    let .Some(shown) = a.pull_request else { return }
+    let p = shown.clone()
+    p.merging = .None
+    a.pull_request = .Some(p)
+}

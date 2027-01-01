@@ -1,0 +1,137 @@
+/// Branches between the current one and main, and diffs that arrive after the selection has moved.
+namespace hotfoot.under_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn commit(dir: str, name: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    hotfoot.history_tests.commit(dir, "$name.txt", "$name\n", name)?
+}
+
+priv fn headings(a: hotfoot.app.App) -> str {
+    let out: Vec<str> = []
+    for line in a.lines { if line is .Heading(text) { out.push(text.clone()) } }
+    std.text.join(out, "; ")
+}
+
+priv fn labels(a: hotfoot.app.App) -> str {
+    let .Menu { choices, .. } = a.mode else { return "" }
+    let out: Vec<str> = []
+    for c in choices { out.push(c.label.clone()) }
+    std.text.join(out, "; ")
+}
+
+/// Makes `branch` look as if it was created this many seconds from the epoch.
+priv fn date(work: str, branch: str, seconds: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.write_text("$work/.git/logs/refs/heads/$branch", "0 0 T <t@t.dev> $seconds +0000\tbranch: Created from HEAD\n")?
+}
+
+test "a branch made on top of another shows it, before and after its first commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        assert headings(a) == "origin/main"
+        let _ = git(work, ["switch", "--quiet", "-c", "top"])
+        a.refresh()
+        assert headings(a) == "On this branch: no commits yet; On feat; origin/main"
+        commit(work, "top one")?
+        a.refresh()
+        assert headings(a) == "On this branch; On feat; origin/main"
+        assert a.repo.commits[1].ahead
+    }
+}
+
+test "a newer branch at the same commit is not under this one, nor is one that was merged in" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = git(work, ["branch", "backup"])
+        date(work, "feat", 100)?
+        date(work, "backup", 200)?
+        a.refresh()
+        assert a.repo.under.len() == 0
+        let _ = git(work, ["branch", "-D", "backup"])
+        let _ = git(work, ["switch", "--quiet", "-c", "side", "origin/main"])
+        commit(work, "side one")?
+        let _ = git(work, ["switch", "--quiet", "feat"])
+        let _ = git(work, ["merge", "--quiet", "--no-edit", "side"])
+        a.refresh()
+        assert a.repo.commits[0].parents == 2 && a.repo.under.len() == 0
+    }
+}
+
+test "a new stack starts with the branches under this one, and each can be left out" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "-c", "middle"])
+        commit(work, "middle one")?
+        let _ = git(work, ["branch", "spare"])
+        let _ = git(work, ["switch", "--quiet", "-c", "top"])
+        commit(work, "top one")?
+        date(work, "middle", 100)?
+        date(work, "spare", 200)?
+        a.refresh()
+        assert headings(a) == "On this branch; On middle, spare; On feat; origin/main"
+        let _ = a.key(.Changes, 's', 0)
+        assert labels(a) == "\u{2713} feat; \u{2713} middle;   spare; start a stack of these, with top on top"
+        let .Run { argv, .. } = a.key(.Changes, 'i', 0) else { assert false; return }
+        assert argv == ["gh", "stack", "init", "feat", "middle", "top"]
+        a.busy = .None
+
+        let _ = a.key(.Changes, 's', 0)
+        for k in b"123" { let _ = a.key(.Changes, k.to_u32(), 0) }
+        let .Run { argv: other, .. } = a.key(.Changes, 'i', 0) else { assert false; return }
+        assert other == ["gh", "stack", "init", "spare", "top"]
+    }
+}
+
+test "a branch above this one in its stack is not shown under it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = git(work, ["branch", "top"])
+        let _ = git(work, ["branch", "loose"])
+        std.sys.write_text("$work/.git/gh-stack", "{\"schemaVersion\":1,\"stacks\":[{\"trunk\":{\"branch\":\"main\"},\"branches\":[{\"branch\":\"feat\"},{\"branch\":\"top\"}]}]}")?
+        commit(work, "two")?
+        a.refresh()
+        assert a.repo.under.len() == 1 && a.repo.under[0].branch == "loose"
+    }
+}
+
+test "moving through commits leaves their diffs to a task, and a key that needs one waits for it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let _ = hotfoot.history_tests.start(t.path())?
+        commit(work, "two")?
+        commit(work, "three")?
+        let a = hotfoot.app.App.new(work)
+        a.refresh()
+        let _ = a.key(.Changes, 'j', 0)
+        let first = a.diff_text.clone()
+        let .Run { argv, .. } = a.wants(.Show) else { assert false; return }
+        let late = git(work, argv[1..].to_vec())
+        let _ = a.key(.Changes, 'j', 0)
+        let _ = a.finished(.Show, true, late, "")
+        assert a.diff_text == first
+
+        let .Run { argv: next, .. } = a.wants(.Show) else { assert false; return }
+        let _ = a.finished(.Show, true, git(work, next[1..].to_vec()), "")
+        assert a.diff_text.contains("+1") && a.wants(.Show) is .None
+
+        let _ = a.key(.Changes, 'k', 0)
+        let _ = a.key(.Diff, 'j', 0)
+        assert a.diff_text.contains("+two")
+        let _ = a.key(.Changes, 'j', 0)
+        assert a.diff_text.contains("+1") && a.wants(.Show) is .None
+    }
+}

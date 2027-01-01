@@ -1,0 +1,135 @@
+/// Searching entries and diffs, and moving between files in multi-file diffs.
+namespace hotfoot.app
+
+/// Direction for moving between search matches.
+@derive(Copy, Eq)
+pub enum SearchStep { Here, Next, Prev }
+
+/// The last search, which belongs to the pane it was made in, and in the diff to one entry.
+pub struct Search {
+    pub text: str = ""
+    pub pane: Pane = .Changes
+    /// The entry whose diff was searched.
+    pub entry: str = ""
+    /// Where the cursor was when the search began.
+    pub from: u64 = 0
+}
+
+pub fn App.ask_search(mut a: App, pane: Pane) {
+    let entry = if a.selected() is .Some(e) { identity(a, e) } else { "" }
+    a.search = Search { pane, entry, from: if pane == .Diff { a.diff_cursor } else { a.cursor } }
+    a.mode = .Ask { label: "Search", input: hotfoot.input.Input {}, purpose: .Search(pane) }
+}
+
+/// What `pane` is being searched for, or nothing.
+pub fn App.sought(a: App, pane: Pane) -> str {
+    if a.search.text.len() == 0 || a.search.pane != pane { return "" }
+    if pane == .Diff && !(a.selected() is .Some(e) && identity(a, e) == a.search.entry) { return "" }
+    a.search.text.clone()
+}
+
+/// Searches again from where the cursor was, for text that is still being typed.
+pub fn App.retype_search(mut a: App, text: str) needs { std.sys.Process, std.sys.Fs } {
+    a.search.text = text.trim().clone()
+    a.search_back()
+    if a.search.text.len() > 0 { a.find(.Here) }
+}
+
+priv fn App.search_back(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    if a.search.pane == .Diff { a.diff_cursor = std.num.min<u64>(a.search.from, std.u64.saturating_sub(a.diff.rows.len(), 1)) }
+    else if a.cursor != a.search.from { a.select(a.search.from) }
+}
+
+/// Ends a search that was given up, with the cursor where it was.
+pub fn App.leave_search(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    a.search_back()
+    a.search = Search {}
+}
+
+priv fn App.haystack(a: App, e: Entry) -> str {
+    match e {
+        .File(i) => "${a.repo.files[i].path} ${a.repo.files[i].from}",
+        .Dir(i) => a.dirs[i].path.clone(),
+        .Commit(i) => "${a.repo.commits[i].hash} ${a.repo.commits[i].author} ${a.repo.commits[i].subject}",
+        .Stashes => if a.stashes_open { "stashes" } else { "stashes ${a.stash_list()}" },
+        .Stash(i) => "${a.repo.stashes[i].ref_name} ${a.repo.stashes[i].subject}",
+        .Branch(i) => a.stack_branch(i),
+        .Pull => if a.pull_request is .Some(p) { "#${p.number} ${p.title}" } else { "" },
+    }
+}
+
+/// The rows of the searched pane that have the text.
+priv fn App.hits(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let needle = std.text.lower(a.search.text)
+    if needle.len() == 0 { return out }
+    if a.search.pane == .Diff {
+        for i in 0..a.diff.rows.len() { if std.text.lower(a.diff.rows[i].text).contains(needle) { out.push(i) } }
+    } else {
+        for i in 0..a.entries.len() { if std.text.lower(a.haystack(a.entries[i])).contains(needle) { out.push(i) } }
+    }
+    out
+}
+
+/// Which match the cursor is on, from 1 and 0 for none of them, and how many there are.
+pub fn App.search_place(a: App) -> (u64, u64) {
+    let all = a.hits()
+    let at = if a.search.pane == .Diff { a.diff_cursor } else { a.cursor }
+    let here = if all.find_index({ i => i == at }) is .Some(k) { k + 1 } else { 0u64 }
+    (here, all.len())
+}
+
+/// Goes to a match, around the end if need be.
+pub fn App.find(mut a: App, dir: SearchStep) needs { std.sys.Process, std.sys.Fs } {
+    let all = a.hits()
+    if all.len() == 0 { return }
+    let at = if a.search.pane == .Diff { a.diff_cursor } else { a.cursor }
+    let to = match dir {
+        .Here => all.find_index({ i => i >= at }) ?? 0,
+        .Next => all.find_index({ i => i > at }) ?? 0,
+        .Prev => {
+            let k = all.find_index({ i => i >= at }) ?? all.len()
+            if k == 0 { all.len() - 1 } else { k - 1 }
+        }
+    }
+    if a.search.pane == .Diff { a.diff_cursor = all[to]; a.rev += 1 } else { a.select(all[to]) }
+}
+
+/// Row indices and paths of every `.File` header in the current diff.
+pub fn App.diff_files(a: App) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for i in 0..a.diff.rows.len() {
+        if a.diff.rows[i].kind == .File { out.push((i, a.diff.rows[i].text.clone())) }
+    }
+    out
+}
+
+/// Moves the diff cursor to the next or previous `.File` header row.
+pub fn App.next_file(mut a: App, forward: bool) {
+    let files = a.diff_files()
+    if files.len() == 0 { return }
+    if forward {
+        for (row, _) in files {
+            if row > a.diff_cursor {
+                a.diff_cursor = row
+                a.diff_top = row
+                a.rev += 1
+                return
+            }
+        }
+        a.say("This is the last file")
+    } else {
+        let k = files.len()
+        while k > 0 {
+            k -= 1
+            if files[k].0 < a.diff_cursor {
+                a.diff_cursor = files[k].0
+                a.diff_top = files[k].0
+                a.rev += 1
+                return
+            }
+        }
+        a.say("This is the first file")
+    }
+}
+

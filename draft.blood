@@ -1,0 +1,40 @@
+/// Messages that were typed and aren't in a commit yet. The one for a new commit is in a file of the
+/// worktree's git directory, so it outlasts hotfoot. The others are for commits that can be gone by then.
+namespace hotfoot.app
+
+/// What a draft is kept under, or nothing for text that isn't worth keeping.
+priv fn draft_key(p: Purpose) -> str {
+    match p {
+        .Commit { .. } => "commit",
+        .Reword(hash) => "reword $hash",
+        .Split { hash, .. } => "split $hash",
+        _ => "",
+    }
+}
+
+priv fn App.draft_file(a: App) -> str { "${a.repo.git_dir}/hotfoot-draft" }
+
+/// The text that was last typed for `p`, or `usual`.
+pub fn App.draft(a: App, p: Purpose, usual: str = "") -> str needs { std.sys.Fs } {
+    if p is .Commit { .. } { return std.sys.Fs.read_text(a.draft_file()) ?? usual.clone() }
+    (a.drafts.lookup(draft_key(p)) ?? usual).clone()
+}
+
+pub fn App.keep_draft(mut a: App, p: Purpose, text: str) needs { std.sys.Fs } {
+    let key = draft_key(p)
+    if key.len() == 0 { return }
+    if text.trim().len() == 0 { a.drop_draft(key); return }
+    if key != "commit" { a.drafts.insert(key, text.clone()); return }
+    if a.draft(p) == text { return }
+    if (try std.sys.write_text(a.draft_file(), text)) is .Err(e) { a.complain("Could not keep the message: ${e.kind}") }
+}
+
+/// Forgets the draft kept under `key`, once its commit is made or it has been emptied.
+pub fn App.drop_draft(mut a: App, key: str) needs { std.sys.Fs } {
+    if key.len() == 0 { return }
+    let _ = a.drafts.remove(key)
+    if key == "commit" && (try std.sys.Fs.remove(a.draft_file())) is .Err(e) && e.kind != .NotFound { a.complain("Could not forget the message: ${e.kind}") }
+}
+
+/// Notes that `e` is under way for the message of `p`, which is no longer needed if that succeeds.
+pub fn App.sending(mut a: App, p: Purpose, e: Effect) { a.sent = if e is .Run { .. } { draft_key(p) } else { "" } }

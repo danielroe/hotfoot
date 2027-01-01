@@ -1,0 +1,326 @@
+/// The plain keys, and when a question comes before they do something.
+namespace hotfoot.quick_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn commit(dir: str, name: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    hotfoot.history_tests.commit(dir, "$name.txt", "$name\n", name)?
+}
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.press(mut a, keys)? }
+
+priv fn select(mut a: hotfoot.app.App, subject: str) { hotfoot.history_tests.select(mut a, subject) }
+
+priv fn log(work: str) -> str needs { std.sys.Process } { hotfoot.history_tests.subjects(work, "origin/main..HEAD") }
+
+/// `feat` with the commits one, two and three, which are on the remote branch too if `pushed`.
+priv fn start(root: str, pushed: bool) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    let _ = git(work, ["commit", "--quiet", "--amend", "-m", "one"])
+    for n in ["two", "three"] { commit(work, n)? }
+    if pushed {
+        let _ = git("$root/remote", ["fetch", "--quiet", "$work", "feat:feat"])
+        let _ = git(work, ["fetch", "--quiet"])
+        let _ = git(work, ["branch", "--quiet", "--set-upstream-to", "origin/feat"])
+    }
+    a.refresh()
+    a
+}
+
+test "c commits everything that was counted when nothing is staged, and only what is staged otherwise" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), false)?
+        press(mut a, "c")?
+        assert a.failed && a.mode is .Browse
+        std.sys.write_text("$work/[new] file.txt", "n\n")?
+        std.sys.write_text("$work/a.txt", "changed\n")?
+        std.sys.Fs.remove("$work/two.txt")?
+        a.refresh()
+        press(mut a, "c")?
+        assert a.mode is .Ask { label, .. } && label == "Commit all 3 files"
+        std.sys.write_text("$work/late.txt", "l\n")?
+        press(mut a, "all of it\n")?
+        assert !a.failed && log(work) == "all of it,three,two,one"
+        assert git(work, ["status", "--short"]) == "?? late.txt"
+
+        std.sys.write_text("$work/a.txt", "again\n")?
+        let _ = git(work, ["add", "late.txt"])
+        a.refresh()
+        press(mut a, "c")?
+        assert a.mode is .Ask { label, .. } && label == "Commit message"
+        press(mut a, "late\n")?
+        assert git(work, ["status", "--short"]) == " M a.txt"
+    }
+}
+
+priv fn check_quick(subject: str, keys: str, after: str, pushed: bool) needs { std.sys.Host } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move t) }
+    let work = "${t.path()}/work"
+    let a = start(t.path(), pushed)?
+    select(mut a, subject)
+    press(mut a, keys)?
+    if pushed && after != "three,two,one" {
+        assert hotfoot.history_tests.question(a).contains("pushed") && log(work) == "three,two,one"
+        press(mut a, "y")?
+    }
+    assert a.mode is .Browse && log(work) == after
+    if after == "three,two,one" { return }
+    press(mut a, "zy")?
+    assert log(work) == "three,two,one"
+}
+
+test "f asks nothing before a commit is pushed, and asks after" {
+    provide { std.sys.Host } {
+        for pushed in [false, true] { check_quick("two", "f", "three,one", pushed)? }
+    }
+}
+
+test "U asks nothing before a commit is pushed, and asks after" {
+    provide { std.sys.Host } {
+        for pushed in [false, true] { check_quick("three", "U", "two,one", pushed)? }
+    }
+}
+
+test "space carry asks nothing before a commit is pushed, and asks after" {
+    provide { std.sys.Host } {
+        for pushed in [false, true] { check_quick("three", " j ", "two,three,one", pushed)? }
+    }
+}
+
+test "space carry returning to its own slot asks nothing" {
+    provide { std.sys.Host } {
+        for pushed in [false, true] { check_quick("two", " jk ", "three,two,one", pushed)? }
+    }
+}
+
+test "f folds only this branch's commits, and fetches on any other row" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), false)?
+        select(mut a, "one")
+        press(mut a, "f")?
+        assert a.failed && log(work) == "three,two,one"
+        select(mut a, "first")
+        assert a.key(.Changes, 'f', 0) is .Run { task, .. } && task == .Fetch
+        a.busy = .None
+        select(mut a, "two")
+        assert a.key(.Changes, 'R', 0) is .Run { task, .. } && task == .Fetch
+        assert log(work) == "three,two,one"
+    }
+}
+
+priv fn check_add_staged(subject: str, changed: str, pushed: bool) needs { std.sys.Host } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move t) }
+    let work = "${t.path()}/work"
+    let a = start(t.path(), pushed)?
+    std.sys.write_text("$work/more.txt", "m\n")?
+    let _ = git(work, ["add", "more.txt"])
+    a.refresh()
+    if subject.len() > 0 { select(mut a, subject) } else { a.cursor = 0 }
+    press(mut a, "A")?
+    assert (a.mode is .Confirm { .. }) == pushed
+    if pushed { press(mut a, "y")? }
+    assert log(work) == "three,two,one"
+    assert git(work, ["show", "--format=", "--name-only", "$changed"]).contains("more.txt")
+}
+
+test "A adds what is staged to an older or latest unpushed commit without asking" {
+    provide { std.sys.Host } {
+        for (subject, changed) in [("one", "HEAD~2"), ("three", "HEAD"), ("", "HEAD")] {
+            check_add_staged(subject, changed, false)?
+        }
+    }
+}
+
+test "A asks before adding what is staged to a pushed commit" {
+    provide { std.sys.Host } {
+        for (subject, changed) in [("one", "HEAD~2"), ("three", "HEAD"), ("", "HEAD")] {
+            check_add_staged(subject, changed, true)?
+        }
+    }
+}
+
+priv fn of(keys: [u8]) -> Vec<hotfoot.pick.Choice> {
+    let out: Vec<hotfoot.pick.Choice> = []
+    for k in keys { out.push(hotfoot.pick.Choice { key: k, label: "" }) }
+    out
+}
+
+test "enter takes the first choice of a menu, but never takes a pull request out of a queue" {
+    assert hotfoot.app.usual(of(b"ca"), .Progress) == .Some('c')
+    assert hotfoot.app.usual(of(b"sr"), .Merge) == .Some('s')
+    assert hotfoot.app.usual(of(b"d!"), .Merge) is .None
+    assert hotfoot.app.usual(of(b"12i"), .NewStack([])) == .Some('i')
+    assert hotfoot.app.usual(of(b""), .Stack) is .None
+}
+
+test "m and enter continue a rebase once its conflict is staged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), false)?
+        let _ = git(work, ["switch", "--quiet", "-c", "other", "origin/main"])
+        hotfoot.history_tests.commit(work, "two.txt", "theirs\n", "theirs")?
+        let _ = git(work, ["switch", "--quiet", "feat"])
+        let _ = git(work, ["rebase", "--quiet", "other"])
+        std.sys.write_text("$work/two.txt", "both\n")?
+        let _ = git(work, ["add", "two.txt"])
+        a.refresh()
+        assert a.repo.operation == .Rebase
+        press(mut a, "m\n")?
+        assert a.repo.operation == .None && log(work) == "three,two,one,theirs"
+    }
+}
+
+test "o opens the page for a new pull request, and it is looked for afterwards" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), true)?
+        press(mut a, "o")?
+        assert a.message.starts_with("Still looking")
+        a.asked_pull = a.repo.branch.clone()
+        a.pull_at = std.sys.Clock.now()
+        commit(work, "four")?
+        a.refresh()
+        press(mut a, "o")?
+        assert a.message == "1 commit is not pushed: press P first"
+        let _ = git(work, ["reset", "--quiet", "--hard", "HEAD~1"])
+        a.refresh()
+        assert a.wants(.PullRequest) is .None
+        let .Run { argv, .. } = a.key(.Changes, 'o', 0) else { assert false; return }
+        assert argv == ["gh", "pr", "create", "--web", "--head", "feat"]
+        let _ = a.finished(.Browse, true, "", "")
+        a.pull_at = 1
+        assert a.wants(.PullRequest) is .Run { .. }
+        a.heard_pull(true, "{\"number\":7,\"state\":\"OPEN\",\"headRefName\":\"feat\"}", "")
+        let _ = a.wants(.PullRequest)
+        assert a.opened_at == 0
+    }
+}
+
+test "A leaves main's last commit alone, and every commit during a rebase" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), false)?
+        let _ = git(work, ["switch", "--quiet", "-c", "fresh", "origin/main"])
+        std.sys.write_text("$work/a.txt", "staged\n")?
+        let _ = git(work, ["add", "a.txt"])
+        a.refresh()
+        assert a.key(.Changes, 'A', 0) is .None && a.failed && a.mode is .Browse
+        let _ = git(work, ["switch", "--quiet", "--detach", "feat"])
+        a.refresh()
+        assert a.key(.Changes, 'A', 0) is .None && a.failed && a.mode is .Browse
+    }
+}
+
+priv fn check_rewritten_ask(subject: str, keys: str, asks: bool) needs { std.sys.Host } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move t) }
+    let work = "${t.path()}/work"
+    let a = start(t.path(), false)?
+    let _ = git("${t.path()}/remote", ["fetch", "--quiet", "$work", "feat:feat"])
+    let _ = git("${t.path()}/remote", ["update-ref", "refs/heads/feat", "feat~2"])
+    let _ = git(work, ["fetch", "--quiet"])
+    let _ = git(work, ["branch", "--quiet", "--set-upstream-to", "origin/feat"])
+    a.refresh()
+    let pushed = git(work, ["rev-parse", "origin/feat"])
+    select(mut a, subject)
+    press(mut a, keys)?
+    assert (a.mode is .Confirm { .. }) == asks
+    if !asks { assert git(work, ["merge-base", "HEAD", "$pushed"]) == pushed && log(work) != "three,two,one" }
+}
+
+test "only carried commits that get a new hash count as rewritten" {
+    provide { std.sys.Host } {
+        for (subject, keys, asks) in [("three", " j ", false), ("three", " jj ", true), ("two", " k ", false)] {
+            check_rewritten_ask(subject, keys, asks)?
+        }
+    }
+}
+
+test "only folded commits that get a new hash count as rewritten" {
+    provide { std.sys.Host } {
+        for (subject, keys, asks) in [("three", "f", false), ("two", "f", true)] {
+            check_rewritten_ask(subject, keys, asks)?
+        }
+    }
+}
+
+test "r rewords the selected commit, says when it is pushed, and explains itself elsewhere" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), true)?
+        commit(work, "four")?
+        std.sys.write_text("$work/a.txt", "x\n")?
+        a.refresh()
+        a.cursor = 0
+        press(mut a, "r")?
+        assert a.mode is .Browse && !a.failed && a.message.len() > 0
+        select(mut a, "four")
+        press(mut a, "r")?
+        assert a.mode is .Ask { label, .. } && label == "New subject"
+        press(mut a, "!\n")?
+        assert log(work) == "four!,three,two,one"
+        select(mut a, "two")
+        press(mut a, "r")?
+        assert a.mode is .Ask { label, .. } && label == "New subject (pushed)"
+    }
+}
+
+test "S asks before it rewrites commits that are pushed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path(), true)?
+        assert a.key(.Changes, 'S', 0) is .None
+        assert hotfoot.history_tests.question(a) == "Rewrite the last 3 commits (3 pushed), signed?"
+        assert a.key(.Changes, 'y', 0) is .Run { task, .. } && task == .Sign
+    }
+}
+
+test "a new pull request comes from the fork, and goes into the branch below in a stack" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), true)?
+        let _ = git(work, ["branch", "low", "HEAD~1"])
+        let _ = git(work, ["remote", "rename", "origin", "upstream"])
+        let _ = git(work, ["remote", "set-url", "upstream", "git@github.com:them/thing.git"])
+        let _ = git(work, ["remote", "add", "origin", "git@github.com:me/thing.git"])
+        let _ = git(work, ["update-ref", "refs/remotes/origin/feat", "HEAD"])
+        let _ = git(work, ["branch", "--quiet", "--set-upstream-to", "origin/feat"])
+        std.sys.write_text("$work/.git/gh-stack", "{\"schemaVersion\":1,\"stacks\":[{\"trunk\":{\"branch\":\"main\"},\"branches\":[{\"branch\":\"low\"},{\"branch\":\"feat\"}]}]}")?
+        a.refresh()
+        a.asked_pull = "feat"
+        a.pull_at = std.sys.Clock.now()
+        let .Run { argv, .. } = a.key(.Changes, 'o', 0) else { assert false; return }
+        assert argv == ["gh", "pr", "create", "--web", "--head", "me:feat", "--base", "low"]
+    }
+}
+
+test "t can push the whole branch from any of its commits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path(), false)?
+        select(mut a, "two")
+        press(mut a, "tbwhole\ny")?
+        assert hotfoot.history_tests.subjects("${t.path()}/remote", "main..whole") == "three,two,one"
+    }
+}

@@ -1,0 +1,144 @@
+/// Telling older versions of this branch's commits on the remote branch from commits that are new
+/// there. Rewriting a pushed commit gives it and those above it other hashes, which looks to git as
+/// if both sides had gone on.
+namespace hotfoot.repo
+
+/// More commits than this on both sides together are not compared, which takes git a while.
+pub const MOST_COMPARED: u64 = 400
+
+/// What rewriting has left on the remote branch.
+@derive(Copy)
+pub struct Rewritten {
+    /// How many commits there are older versions of ones here, or were taken out of this branch.
+    pub old: u64 = 0
+    /// How many of them have no newer version here.
+    pub gone: u64 = 0
+    /// How many commits there are new to this branch.
+    pub theirs: u64 = 0
+}
+
+priv struct Seen {
+    hash: str
+    parents: str
+    /// Who wrote it and when, which stays the same in a rewrite.
+    key: str
+    message: str
+}
+
+/// The questions for git: the commits on each side, and which of them have the same changes.
+pub fn rewritten_asks(upstream: str) -> Vec<Vec<str>> {
+    let format = "--format=%H%x01%P%x01%ae %at%x01%B%x00"
+    [
+        ["log", "--topo-order", format.clone(), "HEAD..$upstream"],
+        ["log", format, "$upstream..HEAD"],
+        ["rev-list", "--cherry-mark", "--left-right", "$upstream...HEAD"],
+    ]
+}
+
+priv fn seen(text: str) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for record in text.split("\0") {
+        let f = record.trim().splitn("\u{1}", 4)
+        if f.len() == 4 { out.push(Seen { hash: f[0].clone(), parents: f[1].clone(), key: f[2].clone(), message: f[3].trim().clone() }) }
+    }
+    out
+}
+
+priv fn reflog_hashes(past: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for line in past.split("\n") {
+        let f = line.splitn(" ", 3)
+        if f.len() >= 2 {
+            if f[0].len() >= 40 { let _ = out.insert(f[0].clone()) }
+            if f[1].len() >= 40 { let _ = out.insert(f[1].clone()) }
+        }
+    }
+    out
+}
+
+/// Git's answers for both sides of a diverged branch and its reflog.
+pub struct Sides {
+    pub theirs: str
+    pub ours: str
+    pub marks: str
+    pub past: str
+}
+
+/// Fills in what is rewritten from git's answers. `sides.past` is the reflog of this branch. What is
+/// in it, and under that, was in this branch once. Anything else can be someone else's newer version,
+/// even when the author and the date are the same.
+pub fn compare(mut s: Snapshot, sides: Sides) {
+    let there = seen(sides.theirs)
+    let here = seen(sides.ours)
+    let same: Set<str> = Set.new()
+    for line in sides.marks.split("\n") { if line.starts_with("=") { let _ = same.insert(line[1..].clone()) } }
+    let r = Rewritten {}
+    s.incoming.clear()
+    let kept: Set<str> = Set.new()
+    let older: Set<str> = Set.new()
+    let once = reflog_hashes(sides.past)
+    let twins = pair(there, here, same)
+    for n in 0..there.len() {
+        let t = there[n].clone()
+        // Every commit comes before its parents.
+        let had = once.contains(t.hash)
+        if had { for p in t.parents.split(" ") { let _ = once.insert(p.clone()) } }
+        let twin = twins[n]
+        let equal = twin is .Some(i) && here[i].message == t.message && same.contains(t.hash) && same.contains(here[i].hash)
+        if equal && twin is .Some(i) { let _ = kept.insert(here[i].hash.clone()) }
+        if had && twin is .Some(i) {
+            r.old += 1
+            let _ = older.insert(here[i].hash.clone())
+        } else if had {
+            r.old += 1
+            if !same.contains(t.hash) { r.gone += 1 }
+        } else {
+            r.theirs += 1
+            if s.incoming.len() < MOST_INCOMING { s.incoming.push(Incoming { subject: subject_of(t.message) }) }
+        }
+    }
+    for i in 0..s.commits.len() {
+        s.commits[i].kept = s.commits[i].unpushed && kept.contains(s.commits[i].hash)
+        s.commits[i].older = s.commits[i].unpushed && older.contains(s.commits[i].hash)
+    }
+    s.rewritten = r
+}
+
+/// For each commit there, the one here that it became. Commits of one second have the same key, so
+/// those that say the same find each other first, and each is taken once. With nothing else in
+/// common, the key has to be theirs alone.
+priv fn pair(there: Vec<Seen>, here: Vec<Seen>, same: Set<str>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    let taken: Vec<bool> = []
+    for _ in there { out.push(.None) }
+    for _ in here { taken.push(false) }
+    let uses: Map<str, u64> = Map.new()
+    for c in there { uses.insert(c.key.clone(), ((try uses.get(c.key)).ok() ?? 0) + 1) }
+    for c in here { uses.insert(c.key.clone(), ((try uses.get(c.key)).ok() ?? 0) + 1) }
+    for pass in 0..4u64 {
+        for n in 0..there.len() {
+            if out[n] is .Some(_) { continue }
+            for i in 0..here.len() {
+                if taken[i] || here[i].key != there[n].key { continue }
+                let alike = match pass {
+                    0 => here[i].message == there[n].message,
+                    1 => subject_of(here[i].message) == subject_of(there[n].message),
+                    2 => same.contains(there[n].hash) && same.contains(here[i].hash),
+                    _ => ((try uses.get(there[n].key)).ok() ?? 0) == 2,
+                }
+                if alike { out[n] = .Some(i); taken[i] = true; break }
+            }
+        }
+    }
+    out
+}
+
+priv fn subject_of(message: str) -> str {
+    let end = message.find("\n") ?? message.len()
+    message[0..end].clone()
+}
+
+/// The commits that `branch` was at.
+pub fn reflog(common_dir: str, branch: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("$common_dir/logs/refs/heads/$branch") ?? ""
+}

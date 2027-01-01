@@ -1,0 +1,134 @@
+/// Picking a commit up, moving it through the list, and putting it down with one rebase. The list
+/// shows where it would be, also when that is in a branch under this one.
+namespace hotfoot.app
+
+/// A row that a carried commit can go past.
+enum Rung { Names(str), Commit(u64) }
+
+/// How many commits from the newest can be put in another order: this branch's own, up to a merge.
+priv fn App.loose(a: App) -> u64 {
+    let n: u64 = 0
+    while n < a.repo.commits.len() && a.repo.commits[n].ahead && a.repo.commits[n].parents == 1 { n += 1 }
+    n
+}
+
+priv fn App.names_at(a: App, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in a.repo.under { if u.at == i { out.push(u.branch.clone()) } }
+    out
+}
+
+/// The rows without the commit `from`, and the place among them where it is now. A branch whose last
+/// commit is taken away ends at the one before it.
+priv fn App.rungs(a: App, from: u64) -> (Vec<Rung>, u64) {
+    let out: Vec<Rung> = []
+    let place: u64 = 0
+    for i in 0..a.loose() {
+        let names = a.names_at(i)
+        if names.len() > 0 { out.push(.Names(std.text.join(names, ", "))) }
+        if i == from { place = out.len() } else { out.push(.Commit(i)) }
+    }
+    (out, place)
+}
+
+/// Picks up the selected commit, and moves it by so many rows at once.
+pub fn App.carry(mut a: App, by: i64) {
+    let .Some(hash) = a.chosen_commit() else { return }
+    let .Some(from) = a.repo.commits.find_index({ c => c.hash == hash }) else { return }
+    if from >= a.loose() { a.complain("The first commit and merges stay where they are"); return }
+    let (rungs, place) = a.rungs(from)
+    if rungs.len() == 0 { a.complain("There is no other commit to move it past"); return }
+    a.mode = .Carry { hash, slot: place }
+    a.carry_by(by)
+}
+
+pub fn App.carry_by(mut a: App, by: i64) {
+    let .Carry { hash, slot } = std.mem.replace(mut a.mode, .Browse) else { return }
+    let from = a.repo.commits.find_index({ c => c.hash == hash }) ?? 0
+    let (rungs, _) = a.rungs(from)
+    let to = slot.to_i64() + by
+    let next = if to < 0 { 0u64 } else { std.num.min<u64>(to.to_u64(), rungs.len()) }
+    a.mode = .Carry { hash: hash.clone(), slot: next }
+    a.rearrange()
+}
+
+/// Lists this branch's commits with the carried one at its place. Answers how many it listed.
+pub fn App.arrange_carried(mut a: App, hash: str, slot: u64) -> u64 {
+    let from = a.repo.commits.find_index({ c => c.hash == hash }) ?? 0
+    let (rungs, place) = a.rungs(from)
+    let pushed = a.pushed_from()
+    if slot != place {
+        // Everything above what is rewritten is no longer on the remote branch.
+        let oldest = from
+        for k in 0..slot { if rungs[k] is .Commit(i) { oldest = std.num.max<u64>(oldest, i) } }
+        let end = if a.repo.under.len() > 0 { a.repo.under[0].at } else { a.loose() }
+        if pushed is .Some(p) { pushed = if std.num.max<u64>(p, oldest + 1) < end { .Some(std.num.max<u64>(p, oldest + 1)) } else { .None } }
+    }
+    if a.lines.len() > 0 { a.lines.push(.Blank) }
+    if a.repo.under.len() > 0 && !(pushed == .Some(0)) { a.lines.push(.Heading("On this branch")) }
+    for k in 0..rungs.len() + 1 {
+        if k == slot {
+            a.say_pushed(pushed == .Some(from))
+            a.lines.push(.Item(a.entries.len()))
+            a.entries.push(.Commit(from))
+        }
+        if k == rungs.len() { break }
+        match rungs[k] {
+            .Names(names) => { a.lines.push(.Blank); a.lines.push(.Heading("On $names")) }
+            .Commit(i) => {
+                a.say_pushed(pushed == .Some(i))
+                a.lines.push(.Item(a.entries.len()))
+                a.entries.push(.Commit(i))
+            }
+        }
+    }
+    a.loose()
+}
+
+priv fn App.say_pushed(mut a: App, here: bool) {
+    if !here { return }
+    if a.lines.len() > 0 && !(a.lines[a.lines.len() - 1] is .Blank) { a.lines.push(.Blank) }
+    a.lines.push(.Heading(a.repo.upstream.clone()))
+}
+
+pub fn App.carry_key(mut a: App, code: u32) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if code == 'j' || code == terminal.KEY_DOWN { a.carry_by(1) }
+    else if code == 'k' || code == terminal.KEY_UP { a.carry_by(-1) }
+    else if code == terminal.KEY_ENTER || code == ' ' { return a.put_down() }
+    else if code == terminal.KEY_ESCAPE || code == 'q' { a.mode = .Browse; a.rearrange() }
+    .None
+}
+
+priv fn App.put_down(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Carry { hash, slot } = std.mem.replace(mut a.mode, .Browse) else { return .None }
+    let from = a.repo.commits.find_index({ c => c.hash == hash }) ?? 0
+    let (rungs, place) = a.rungs(from)
+    if slot == place { a.rearrange(); return .None }
+    // What it goes on top of, and whether that is as the last commit of the branch named above it.
+    let onto: Option<u64> = .None
+    for k in slot..rungs.len() { if rungs[k] is .Commit(i) { onto = .Some(i); break } }
+    let into = slot > 0 && rungs[slot - 1] is .Names(_)
+    let lowest = std.num.max<u64>(from, onto ?? a.loose() - 1)
+    // The branches that have the commit before the move, or after it.
+    let changed: Vec<str> = []
+    for k in 0..std.num.max<u64>(slot, place) { if rungs[k] is .Names(names) { for n in names.split(", ") { changed.push(n.clone()) } } }
+    if a.elsewhere(changed) is .Some(why) { a.rearrange(); a.complain(why); return .None }
+    let below = if onto is .Some(i) { a.repo.commits[i].hash.clone() } else { "" }
+    let .Some(s) = a.rebase(hash, if into { .Into } else { .Over }, lowest - from, below) else { a.rearrange(); return .None }
+    // What it goes on top of keeps its hash.
+    let oldest = std.num.max<u64>(from, if onto is .Some(i) { std.u64.saturating_sub(i, 1) } else { lowest })
+    if !a.repo.commits[oldest].pushed() { return a.begin([s], "Moved ${hash[0..7]}") }
+    a.rearrange()
+    a.ask("Move ${hash[0..7]}? That rewrites commits that are pushed already", [s], "Moved ${hash[0..7]}")
+    .None
+}
+
+/// Why these branches can't change along with this one: git leaves a branch where it is while it is
+/// checked out in another worktree.
+pub fn App.elsewhere(a: App, names: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    for name in names {
+        let place = a.read(["for-each-ref", "--format=%(worktreepath)", "refs/heads/$name"])
+        if place.len() > 0 && place != a.repo.root { return .Some("$name is checked out in $place, so its commits have to be moved there") }
+    }
+    .None
+}

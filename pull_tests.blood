@@ -1,0 +1,215 @@
+/// Pull requests, with GitHub's answers written out here.
+namespace hotfoot.pull_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.press(mut a, keys)? }
+
+test "the owner is read from every form of a GitHub address" {
+    assert hotfoot.app.owner_of("https://github.com/yamachi4416/nuxt.git") == "yamachi4416"
+    assert hotfoot.app.owner_of("git@github.com:nuxt/nuxt.git") == "nuxt"
+    assert hotfoot.app.owner_of("ssh://git@github.com/nuxt/nuxt/") == "nuxt"
+    assert hotfoot.app.owner_of("") == ""
+}
+
+test "a pull request is looked for by what the branch follows, not by its local name" {
+    assert hotfoot.app.selectors(hotfoot.app.Tracking { branch: "pr-12", merge: "refs/heads/fix/x", owner: "someone", home: "nuxt" }) == ["someone:fix/x", "pr-12"]
+    assert hotfoot.app.selectors(hotfoot.app.Tracking { branch: "fix/x", merge: "refs/heads/fix/x", owner: "nuxt", home: "nuxt" }) == ["fix/x"]
+    assert hotfoot.app.selectors(hotfoot.app.Tracking { branch: "fix/x", merge: "", owner: "", home: "nuxt" }) == ["fix/x"]
+    assert hotfoot.app.selectors(hotfoot.app.Tracking { branch: "review", merge: "refs/pull/37821/head", owner: "nuxt", home: "nuxt" }) == ["37821"]
+}
+
+const CHECKS: str = "[{\"name\":\"test\",\"workflowName\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"startedAt\":\"2026-12-31T01:00:00Z\"},{\"name\":\"test\",\"workflowName\":\"ci\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2026-12-31T02:00:00Z\"},{\"name\":\"lint\",\"workflowName\":\"ci\",\"status\":\"IN_PROGRESS\",\"conclusion\":\"\",\"startedAt\":\"2026-12-31T02:00:00Z\"},{\"name\":\"bot\",\"conclusion\":\"SKIPPED\"},{\"__typename\":\"StatusContext\",\"context\":\"deploy\",\"state\":\"SUCCESS\"}]"
+
+priv fn answer(number: u64, head: str, more: str) -> str {
+    "{\"number\":$number,\"title\":\"a title\",\"state\":\"OPEN\",\"isDraft\":false,\"baseRefName\":\"main\",\"headRefName\":\"fix/x\",\"headRefOid\":\"$head\",\"headRepositoryOwner\":{\"login\":\"someone\"},\"isCrossRepository\":true,\"maintainerCanModify\":true,\"author\":{\"login\":\"someone\"},\"reviewDecision\":\"\",\"mergeable\":\"MERGEABLE\",\"statusCheckRollup\":$CHECKS$more}"
+}
+
+test "only the latest run of a check counts" {
+    let p = std.json.decode<hotfoot.app.PullRequest>(answer(1, "abc", ""))?
+    assert p.count(.Failed) == 0
+    assert p.count(.Passed) == 2 && p.count(.Running) == 1 && p.count(.Skipped) == 1
+    assert hotfoot.view.pull_health(p).0 == "\u{25cf} 1 running"
+}
+
+test "an answer with nothing in its optional parts is still read" {
+    let p = std.json.decode<hotfoot.app.PullRequest>("{\"number\":1,\"headRepositoryOwner\":null,\"statusCheckRollup\":null,\"mergeable\":null,\"author\":null}")?
+    assert p.latest().len() == 0 && p.source() == ""
+    assert p.rows_with_checks().0.len() > 1
+}
+
+/// The branch `fix/x` as `gh pr checkout` leaves it for a fork: it follows an address.
+priv fn checked_out(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    let _ = git(root, ["init", "--quiet", "--bare", "fork"])
+    let _ = git("$root/fork", ["fetch", "--quiet", "$work", "feat:fix/x"])
+    let _ = git(work, ["branch", "--quiet", "-m", "fix/x"])
+    let _ = git(work, ["config", "branch.fix/x.remote", "$root/fork"])
+    let _ = git(work, ["config", "branch.fix/x.merge", "refs/heads/fix/x"])
+    a.refresh()
+    a
+}
+
+test "after gh pr checkout of a fork the branch counts as pushed, and P goes to the fork" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = checked_out(t.path())?
+        assert a.repo.upstream == ""
+        let head = git(work, ["rev-parse", "HEAD"])
+        let _ = a.finished(.PullRequest, true, answer(12, head, ""), "")
+        assert a.repo.upstream == "someone:fix/x"
+        assert a.repo.to_push == 0 && a.repo.to_pull == 0 && !a.repo.commits[0].unpushed
+        assert a.entries[0] is .Pull
+
+        hotfoot.history_tests.commit(work, "f2.txt", "2\n", "mine")?
+        a.refresh()
+        assert a.repo.to_push == 1 && a.repo.commits[0].unpushed
+        press(mut a, "P")?
+        assert a.repo.to_push == 0 && !a.repo.commits[0].unpushed
+        assert a.pull_request is .Some(p) && p.waiting
+        assert hotfoot.history_tests.subjects("${t.path()}/fork", "fix/x") == "mine,feat one,first"
+        assert git("${t.path()}/remote", ["branch"]) == "* main"
+    }
+}
+
+test "a pull request with commits that aren't here says so, and P waits for p" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = checked_out(t.path())?
+        let _ = a.finished(.PullRequest, true, answer(12, "1234567890123456789012345678901234567890", ""), "")
+        assert a.repo.unfetched
+        press(mut a, "P")?
+        assert a.failed && a.message.contains("press p")
+    }
+}
+
+test "P refuses when only the author can push" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = checked_out(t.path())?
+        let head = git("${t.path()}/work", ["rev-parse", "HEAD"])
+        let _ = a.finished(.PullRequest, true, answer(12, head, "").replace("\"maintainerCanModify\":true", "\"maintainerCanModify\":false"), "")
+        press(mut a, "P")?
+        assert a.failed && a.message.contains("Only its author")
+    }
+}
+
+test "each way of finding it is tried in turn, and a real problem is said once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = checked_out(t.path())?
+        let _ = git("${t.path()}/work", ["config", "branch.fix/x.remote", "https://github.com/someone/repo.git"])
+        let _ = git("${t.path()}/work", ["branch", "--quiet", "-m", "review"])
+        a.refresh()
+        let .Run { argv: first, .. } = a.wants(.PullRequest) else { assert false; return }
+        assert first[3] == "someone:fix/x"
+        let _ = a.finished(.PullRequest, false, "", "no pull requests found for branch")
+        let .Run { argv: second, .. } = a.wants(.PullRequest) else { assert false; return }
+        assert second[3] == "review"
+        let _ = a.finished(.PullRequest, false, "", "no pull requests found for branch")
+        let .Run { argv: third, .. } = a.wants(.PullRequest) else { assert false; return }
+        assert third[2] == "list"
+        let _ = a.finished(.PullRequest, true, "", "")
+        assert a.wants(.PullRequest) is .None && !a.failed
+
+        a.forget_pull()
+        a.message = ""
+        let _ = a.finished(.PullRequest, false, "", "gh: To use GitHub CLI, please run gh auth login")
+        assert a.failed && a.message.contains("gh auth login")
+        assert a.wants(.PullRequest) is .None
+    }
+}
+
+test "pull requests join the branch picker while it is open, and a number is enough" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        assert a.key(.Changes, 'b', 0) is .Run { task, .. } && task == .PullList
+        let _ = a.finished(.PullList, true, "[{\"number\":7,\"title\":\"fix the thing\",\"author\":{\"login\":\"someone\"}}]", "")
+        for k in b"thing" { let _ = a.key(.Changes, k.to_u32(), 0) }
+        assert a.key(.Changes, terminal.KEY_ENTER, 0) is .Run { argv, .. } && argv == ["gh", "pr", "checkout", "7"]
+        assert hotfoot.app.number_of("#123") == .Some(123)
+        assert hotfoot.app.number_of("fix/#123") is .None
+    }
+}
+
+test "a branch that is checked out elsewhere opens that worktree" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = git("${t.path()}/work", ["worktree", "add", "--quiet", "-b", "other", "../tree"])
+        let place = git("${t.path()}/tree", ["rev-parse", "--show-toplevel"])
+        let _ = a.key(.Changes, 'b', 0)
+        for k in b"other" { let _ = a.key(.Changes, k.to_u32(), 0) }
+        assert a.key(.Changes, terminal.KEY_ENTER, 0) is .Go(path) && path == place
+    }
+}
+
+test "a branch without commits of its own is not looked for by a commit of main" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        press(mut a, "Uy")?
+        assert !a.repo.commits[0].ahead
+        let .Run { argv, .. } = a.wants(.PullRequest) else { assert false; return }
+        assert argv[2] == "view"
+        let _ = a.finished(.PullRequest, false, "", "no pull requests found")
+        assert a.wants(.PullRequest) is .None
+    }
+}
+
+test "o opens the pull request that was found, from either pane" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        assert a.key(.Changes, 'o', 0) is .None && a.failed
+        let _ = a.finished(.PullRequest, true, answer(12, "", ""), "")
+        a.select(0)
+        assert a.key(.Diff, 'o', 0) is .Run { argv, .. } && argv == ["gh", "pr", "view", "12", "--web"]
+    }
+}
+
+test "status contexts keep the newest run using createdAt" {
+    let json = "{\"number\":1,\"state\":\"OPEN\",\"statusCheckRollup\":[{\"context\":\"deploy\",\"state\":\"FAILURE\",\"createdAt\":\"2026-01-01T00:00:00Z\"},{\"context\":\"deploy\",\"state\":\"SUCCESS\",\"createdAt\":\"2026-01-01T00:05:00Z\"}]}"
+    let p = std.json.decode<hotfoot.app.PullRequest>(json)?
+    assert p.latest().len() == 1
+    assert p.count(.Passed) == 1 && p.count(.Failed) == 0
+}
+
+test "actions check URLs resolve to gh run view commands and show failed logs in the diff pane" {
+    assert hotfoot.app.actions_log_argv("https://github.com/nuxt/nuxt/actions/runs/12345/job/67890") == .Some(["gh", "run", "view", "--job=67890", "--log-failed"])
+    assert hotfoot.app.actions_log_argv("https://github.com/nuxt/nuxt/actions/runs/12345") == .Some(["gh", "run", "view", "12345", "--log-failed"])
+    assert hotfoot.app.actions_log_argv("https://vercel.com/deploy/abc") is .None
+
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let json = "{\"number\":42,\"title\":\"fix it\",\"state\":\"OPEN\",\"baseRefName\":\"main\",\"headRefName\":\"feat\",\"latestReviews\":[{\"author\":{\"login\":\"alice\"},\"state\":\"APPROVED\"}],\"statusCheckRollup\":[{\"name\":\"unit\",\"conclusion\":\"FAILURE\",\"detailsUrl\":\"https://github.com/org/repo/actions/runs/99/job/555\"}]}"
+        let _ = a.finished(.PullRequest, true, json, "")
+        a.select(0)
+        a.show_selected()
+        assert a.diff.rows.find_index({ r => r.text.contains("Approved by alice") }) is .Some(_)
+        assert a.pr_checks.len() == 1
+        a.diff_cursor = a.pr_checks[0].0
+        assert a.key(.Diff, 'l', 0) is .Run { task, argv } && task == .CheckLog && argv == ["gh", "run", "view", "--job=555", "--log-failed"]
+        let _ = a.finished(.CheckLog, true, "FAIL src/a.test.ts\n", "")
+        assert a.is_holding() && a.diff.rows[0].text == "FAIL src/a.test.ts"
+        a.heard_pull(true, json, "")
+        assert a.is_holding() && a.diff.rows[0].text == "FAIL src/a.test.ts"
+        let _ = a.key(.Diff, terminal.KEY_ESCAPE, 0)
+        assert !a.is_holding() && a.pr_checks.len() == 1
+        a.diff_cursor = a.pr_checks[0].0
+        assert a.key(.Diff, 'o', 0) is .Run { task, argv } && task == .Browse && argv[1] == "https://github.com/org/repo/actions/runs/99/job/555"
+    }
+}

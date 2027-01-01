@@ -1,0 +1,126 @@
+/// Questions answered in Rex's popup, with its answers given here.
+namespace hotfoot.popup_tests
+
+priv fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    a.popups = true
+    a
+}
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    hotfoot.history_tests.press(mut a, keys)?
+}
+
+priv fn select(mut a: hotfoot.app.App, subject: str) { hotfoot.history_tests.select(mut a, subject) }
+
+/// Gives the app the popup's answer and runs what follows from it.
+priv fn hear(mut a: hotfoot.app.App, said: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let effect = a.finished(.Popup, true, said, "")
+    hotfoot.history_tests.drive(mut a, move effect)?
+}
+
+priv fn open(mut a: hotfoot.app.App) -> str needs { std.sys.Host } {
+    let .Run { argv, .. } = a.wants(.Popup) else { return "" }
+    a.popup = .Open
+    let file = argv[argv.len() - 1][1..].clone()
+    std.sys.Fs.read_text(file) ?? ""
+}
+
+test "a commit message and an author come from the popup" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        select(mut a, "feat one")
+        press(mut a, "wr")?
+        assert open(mut a).contains("feat one")
+        assert a.wants(.Popup) is .None
+        hear(mut a, "{\"text\":\"it's \\\"new\\\"\"}")?
+        assert git(work, ["log", "-1", "--format=%s"]) == "it's \"new\""
+
+        select(mut a, "it's \"new\"")
+        press(mut a, "wo")?
+        assert open(mut a).contains("person")
+        hear(mut a, "{\"text\":\"Nora <n@x.dev>\"}")?
+        assert git(work, ["log", "-1", "--format=%an %ae"]) == "Nora n@x.dev"
+    }
+}
+
+test "the popup switches to a listed branch, to a pull request, and to a new branch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        assert a.wants(.PullList) is .Run { .. }
+        let _ = a.finished(.PullList, true, "[{\"number\":7,\"title\":\"fix it\",\"author\":{\"login\":\"someone\"}}]", "")
+        assert a.wants(.PullList) is .None
+
+        press(mut a, "b")?
+        assert open(mut a).contains("#7 fix it (someone)")
+        let .Pick { picker, .. } = a.mode else { assert false; return }
+        let place = picker.items.find_index({ i => i.value.starts_with("#7") }) ?? 999
+        let _ = a.finished(.PullList, true, "[{\"number\":9,\"title\":\"other\"},{\"number\":7,\"title\":\"fix it\"}]", "")
+        assert a.finished(.Popup, true, "{\"answer\":\"$place\"}", "") is .Run { argv, .. } && argv == ["gh", "pr", "checkout", "7"]
+        a.busy = .None
+
+        press(mut a, "b")?
+        let _ = open(mut a)
+        hear(mut a, "{\"text\":\"main\"}")?
+        assert git(work, ["branch", "--show-current"]) == "main"
+
+        press(mut a, "b")?
+        let _ = open(mut a)
+        hear(mut a, "{\"text\":\"brand-new\"}")?
+        assert git(work, ["branch", "--show-current"]) == "brand-new"
+    }
+}
+
+test "the popup for a first push starts with the branch's own name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "P")?
+        let _ = open(mut a)
+        hear(mut a, "{\"answer\":\"0\"}")?
+        assert a.repo.upstream == "origin/feat"
+    }
+}
+
+test "without a popup the pane asks, and what is typed there wins over the popup" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        select(mut a, "feat one")
+        for said in ["{\"why\":\"unsupported\"}", "{\"why\":\"no_client\"}", "not json"] {
+            press(mut a, "wr")?
+            let _ = open(mut a)
+            assert a.finished(.Popup, true, said, "") is .None
+            assert a.asking() && a.wants(.Popup) is .None
+            let _ = a.key(.Changes, terminal.KEY_ESCAPE, 0)
+        }
+        press(mut a, "wr")?
+        let _ = open(mut a)
+        let _ = a.finished(.Popup, false, "", "Error: no action named \"hotfoot_ask\". Run \"rex actions\" to list them.")
+        assert a.asking() && a.no_popup == "no popup: add hotfoot_ask to your Rex config"
+        let _ = a.key(.Changes, terminal.KEY_ESCAPE, 0)
+        press(mut a, "wr")?
+        let _ = open(mut a)
+        press(mut a, "!")?
+        assert a.popup == .Passed && a.finished(.Popup, true, "{\"text\":\"late\"}", "") is .None
+        press(mut a, "\n")?
+        assert git(work, ["log", "-1", "--format=%s"]) == "feat one!"
+
+        select(mut a, "feat one!")
+        press(mut a, "wr")?
+        let _ = open(mut a)
+        let _ = a.finished(.Popup, true, "{\"why\":\"cancelled\"}", "")
+        assert a.mode is .Browse && git(work, ["log", "-1", "--format=%s"]) == "feat one!"
+    }
+}

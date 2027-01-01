@@ -1,0 +1,73 @@
+/// What happens while nobody looks, and when hotfoot itself waits for someone.
+namespace hotfoot.app
+
+/// How long signing can take before it is likely to wait for a touch or a password.
+const KEY_NS: u64 = 1_500_000_000
+
+/// Notes whether anyone can see the panes. What arrives meanwhile is marked until it is selected.
+pub fn App.set_away(mut a: App, away: bool) {
+    a.away = away
+    a.visit()
+}
+
+/// Takes the mark from the selected commit, if anyone is there to see it.
+pub fn App.visit(mut a: App) {
+    if a.away || a.unseen.len() == 0 { return }
+    if a.selected() is .Some(.Commit(i)) && a.unseen.remove(key_of_commit(a.repo.commits[i])) { a.rev += 1 }
+}
+
+pub fn App.is_unseen(a: App, c: hotfoot.repo.Commit) -> bool { a.unseen.len() > 0 && a.unseen.contains(key_of_commit(c)) }
+
+/// Marks the commits above the newest known one, and drops the marks of those that are gone.
+pub fn App.note_unseen(mut a: App, keys: Vec<str>) {
+    if a.known_branch != a.repo.branch { a.unseen = Set.new(); return }
+    if a.away && a.busy is .None && !a.acted {
+        let last: u64 = 0
+        for i in 0..keys.len() { if a.known.contains(keys[i]) { last = i } }
+        for i in 0..last { if !a.known.contains(keys[i]) { let _ = a.unseen.insert(keys[i].clone()) } }
+    }
+    if a.unseen.len() == 0 { return }
+    let left: Set<str> = Set.new()
+    for k in keys { if a.unseen.contains(k) { let _ = left.insert(k.clone()) } }
+    a.unseen = left
+}
+
+/// Notes how long a signature is taking. git writes the message of a commit after the hooks that can
+/// be slow and before it signs, and a rebase lists each commit before that.
+pub fn App.watch_key(mut a: App, now: u64) needs { std.sys.Fs } {
+    let signing = a.busy is .Some(t) && (t == .Sign || (a.repo.signs && t is .Commit | .Amend))
+    if !signing {
+        a.key = KeyWatch {}
+        if a.waits_for_key { a.waits_for_key = false; a.rev += 1 }
+        return
+    }
+    let all = a.busy == .Some(Task.Sign)
+    let mark = if all { "${a.motion.signed}" } else if (try std.sys.Fs.stat("${a.repo.git_dir}/COMMIT_EDITMSG")) is .Ok(st) { "${st.modified.ns}" } else { "none" }
+    if mark != a.key.mark {
+        // The message of the commit before says nothing yet.
+        if all || a.key.mark.len() > 0 { a.key.due = now + KEY_NS }
+        a.key.mark = mark
+    }
+    let waits = a.key.due > 0 && now >= a.key.due
+    if waits != a.waits_for_key { a.waits_for_key = waits; a.rev += 1 }
+}
+
+/// When the signature in progress counts as waiting for its key, and what tells that it has begun.
+pub struct KeyWatch {
+    pub due: u64 = 0
+    pub mark: str = ""
+}
+
+/// What hotfoot is doing, when that has changed, for terminals that keep track of their programs:
+/// https://www.superlogical.com/rex/docs/build/program-status
+pub fn App.report(mut a: App) -> str {
+    let (state, text) = if a.waits_for_key { ("blocked:kind=auth", "Waiting for your signing key") }
+        else if a.busy is .Some(t) { ("working", t.name()) }
+        else if a.away && a.owed && a.message.len() > 0 { (if a.failed { "error" } else { "done" }, a.message.clone()) }
+        else { ("idle", "") }
+    let now = "$state $text"
+    if now == a.reported || (a.reported.len() == 0 && state == "idle") { return "" }
+    a.reported = now
+    let message = if text.len() > 0 { ":msg=${std.enc.base64_str(std.bytes.of_str(text), .Standard)}" } else { "" }
+    "\x1b]7501;state=$state:app=hotfoot$message\x1b\\"
+}

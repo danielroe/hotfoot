@@ -1,0 +1,290 @@
+/// Splitting, uncommitting and undoing in real repositories.
+namespace hotfoot.split_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn subjects(dir: str) -> str needs { std.sys.Process } { hotfoot.history_tests.subjects(dir, "origin/main..HEAD") }
+
+priv fn in_diff(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    for i in 0..keys.len() {
+        let e = a.key(.Diff, if keys.byte(i) == '\n' { terminal.KEY_ENTER } else { keys.byte(i).to_u32() }, 0)
+        hotfoot.history_tests.drive(mut a, move e)?
+    }
+}
+
+/// A commit `big` that changes lines one and three of `a.txt` and adds `new.txt`, with `above`
+/// after it when asked for.
+priv fn big(root: str, above: bool) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    std.sys.write_text("$work/a.txt", "ONE\ntwo\nTHREE\n")?
+    hotfoot.history_tests.commit(work, "new.txt", "n\n", "big")?
+    if above { hotfoot.history_tests.commit(work, "f2.txt", "2\n", "above")? }
+    std.sys.write_text("$work/f1.txt", "in progress\n")?
+    a.refresh()
+    hotfoot.history_tests.select(mut a, "big")
+    a.show_selected()
+    a
+}
+
+priv fn row_of(a: hotfoot.app.App, text: str) -> u64 { a.diff.rows.find_index({ r => r.text == text }) ?? 9999 }
+
+priv fn mark(mut a: hotfoot.app.App, text: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    a.diff_cursor = row_of(a, text)
+    in_diff(mut a, "x")?
+}
+
+test "marked changes of two files go into a commit before, and the end result is the same" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = big(t.path(), true)?
+        let _ = git(work, ["branch", "at-big", "HEAD~1"])
+        let end = git(work, ["rev-parse", "HEAD^{tree}"])
+        mark(mut a, "THREE")?
+        mark(mut a, "n")?
+        in_diff(mut a, " bfirst part\n")?
+        assert subjects(work) == "above,big,first part,feat one"
+        assert git(work, ["show", "HEAD~2:a.txt"]) == "one\ntwo\nTHREE"
+        assert git(work, ["show", "HEAD~2:new.txt"]) == "n"
+        assert git(work, ["show", "HEAD~1:a.txt"]) == "ONE\ntwo\nTHREE"
+        assert git(work, ["rev-parse", "HEAD^{tree}"]) == end
+        assert git(work, ["rev-parse", "at-big"]) == git(work, ["rev-parse", "HEAD~1"])
+        assert git(work, ["status", "--short"]) == " M f1.txt"
+    }
+}
+
+test "the change at the cursor goes into a commit after the last one, with nothing checked out" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = big(t.path(), false)?
+        let _ = git(work, ["commit", "--quiet", "--amend", "--author=Someone Else <s@e.dev>", "-m", "big\n\nWith a body."])
+        a.refresh()
+        a.diff_cursor = row_of(a, "ONE")
+        in_diff(mut a, " asecond part\n")?
+        assert subjects(work) == "second part,big,feat one"
+        assert git(work, ["show", "HEAD~1:a.txt"]) == "one\ntwo\nTHREE"
+        assert git(work, ["show", "HEAD:a.txt"]) == "ONE\ntwo\nTHREE"
+        assert git(work, ["log", "-1", "--format=%an %b", "HEAD~1"]) == "Someone Else With a body."
+        assert git(work, ["status", "--short"]) == " M f1.txt"
+        assert std.sys.Fs.read_text("$work/f1.txt")? == "in progress\n"
+    }
+}
+
+test "a commit can't be split into itself and nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = big(t.path(), false)?
+        for text in ["ONE", "THREE", "n"] { mark(mut a, text)? }
+        in_diff(mut a, " ball\n")?
+        assert a.failed && subjects("${t.path()}/work") == "big,feat one"
+    }
+}
+
+test "changes taken out of the last commit are staged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = big(t.path(), false)?
+        mark(mut a, "THREE")?
+        in_diff(mut a, " u")?
+        assert git(work, ["show", "HEAD:a.txt"]) == "ONE\ntwo\nthree"
+        assert git(work, ["diff", "--cached", "--name-only"]) == "a.txt"
+        assert std.sys.Fs.read_text("$work/a.txt")? == "ONE\ntwo\nTHREE\n"
+    }
+}
+
+test "U takes back a commit and what is above it, and z brings them back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = big(t.path(), true)?
+        let head = git(work, ["rev-parse", "HEAD"])
+        hotfoot.history_tests.press(mut a, "Uy")?
+        assert subjects(work) == "feat one"
+        assert git(work, ["diff", "--cached", "--name-only"]) == "a.txt\nf2.txt\nnew.txt"
+        hotfoot.history_tests.press(mut a, "zy")?
+        assert git(work, ["rev-parse", "HEAD"]) == head
+        assert git(work, ["status", "--short"]) == " M f1.txt"
+    }
+}
+
+test "z puts back a dropped commit, its files and the branches that moved, and keeps other work" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = big(t.path(), true)?
+        hotfoot.history_tests.commit(work, "f3.txt", "3\n", "top")?
+        let _ = git(work, ["branch", "middle", "HEAD~1"])
+        std.sys.write_text("$work/a.txt", "ONE\ntwo\nTHREE\nmore\n")?
+        a.refresh()
+        let head = git(work, ["rev-parse", "HEAD"])
+        let middle = git(work, ["rev-parse", "middle"])
+        hotfoot.history_tests.select(mut a, "above")
+        hotfoot.history_tests.press(mut a, "dy")?
+        assert !std.sys.Fs.exists("$work/f2.txt")?
+        assert git(work, ["rev-parse", "middle"]) != middle
+        hotfoot.history_tests.press(mut a, "z")?
+        assert hotfoot.history_tests.question(a).contains("and 1 more with it")
+        hotfoot.history_tests.press(mut a, "y")?
+        assert git(work, ["rev-parse", "HEAD"]) == head && git(work, ["rev-parse", "middle"]) == middle
+        assert std.sys.Fs.exists("$work/f2.txt")?
+        assert std.sys.Fs.read_text("$work/a.txt")? == "ONE\ntwo\nTHREE\nmore\n"
+    }
+}
+
+test "z after a commit or an amend leaves its changes staged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("$work/f1.txt", "changed\n")?
+        a.refresh()
+        hotfoot.history_tests.press(mut a, "acmessage\n")?
+        assert subjects(work) == "message,feat one"
+        hotfoot.history_tests.press(mut a, "zy")?
+        assert subjects(work) == "feat one" && git(work, ["status", "--short"]) == "M  f1.txt"
+        hotfoot.history_tests.press(mut a, "Ay")?
+        assert git(work, ["show", "HEAD:f1.txt"]) == "changed"
+        hotfoot.history_tests.press(mut a, "zy")?
+        assert git(work, ["show", "HEAD:f1.txt"]) == "1" && git(work, ["status", "--short"]) == "M  f1.txt"
+    }
+}
+
+test "z goes back past a rebase that stopped and went on, but not past work done since" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.commit(work, "a.txt", "one\nmine\nthree\n", "change two")?
+        let head = git(work, ["rev-parse", "HEAD"])
+        hotfoot.history_tests.elsewhere(t.path(), "main", "a.txt", "one\ntheirs\nthree\n")?
+        a.refresh()
+        hotfoot.history_tests.press(mut a, "uy")?
+        assert a.repo.operation == .Rebase
+        std.sys.write_text("$work/a.txt", "one\nboth\nthree\n")?
+        hotfoot.history_tests.press(mut a, " mc")?
+        assert git(work, ["rev-parse", "HEAD"]) != head
+        hotfoot.history_tests.press(mut a, "zy")?
+        assert git(work, ["rev-parse", "HEAD"]) == head
+        assert std.sys.Fs.read_text("$work/a.txt")? == "one\nmine\nthree\n"
+
+        hotfoot.history_tests.select(mut a, "change two")
+        hotfoot.history_tests.press(mut a, "dy")?
+        hotfoot.history_tests.commit(work, "later.txt", "l\n", "later")?
+        a.refresh()
+        hotfoot.history_tests.press(mut a, "z")?
+        assert a.failed && a.mode is .Browse
+    }
+}
+
+test "an undo that can't be done yet can be tried again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.commit(work, "a.txt", "one\nmine\nthree\n", "change two")?
+        a.refresh()
+        let head = git(work, ["rev-parse", "HEAD"])
+        hotfoot.history_tests.select(mut a, "change two")
+        hotfoot.history_tests.press(mut a, "dy")?
+        std.sys.write_text("$work/a.txt", "one\nother work\nthree\n")?
+        hotfoot.history_tests.press(mut a, "zy")?
+        assert a.failed && std.sys.Fs.read_text("$work/a.txt")? == "one\nother work\nthree\n"
+        let _ = git(work, ["restore", "a.txt"])
+        hotfoot.history_tests.press(mut a, "zy")?
+        assert git(work, ["rev-parse", "HEAD"]) == head
+    }
+}
+
+test "undo still works after hotfoot starts again, and from another hotfoot on the same worktree" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = big(t.path(), true)?
+        let head = git(work, ["rev-parse", "HEAD"])
+        let other = hotfoot.app.App.new(work)
+        other.refresh()
+        hotfoot.history_tests.select(mut a, "above")
+        hotfoot.history_tests.press(mut a, "dy")?
+        let dropped = git(work, ["rev-parse", "HEAD"])
+        assert dropped != head
+        other.refresh()
+        hotfoot.history_tests.press(mut other, "zy")?
+        assert git(work, ["rev-parse", "HEAD"]) == head
+        hotfoot.history_tests.press(mut a, "z")?
+        assert a.mode is .Browse && !a.failed
+
+        let _ = git(work, ["worktree", "add", "--quiet", "-b", "side", "../side"])
+        let elsewhere = hotfoot.app.App.new("${t.path()}/side")
+        elsewhere.refresh()
+        hotfoot.history_tests.press(mut elsewhere, "z")?
+        assert elsewhere.mode is .Browse
+    }
+}
+
+test "an undo list that can't be read counts as empty" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("${t.path()}/work/.git/hotfoot-undo", "{not json")?
+        hotfoot.history_tests.press(mut a, "z")?
+        assert a.mode is .Browse && !a.failed
+    }
+}
+
+test "splitting after keeps a literal placeholder in the commit message intact" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = big(t.path(), false)?
+        a.diff_cursor = row_of(a, "ONE")
+        in_diff(mut a, " ahandle {lower} bound\n")?
+        assert !a.failed
+        assert git(work, ["log", "-1", "--format=%s"]) == "handle {lower} bound"
+        for entry in std.sys.Fs.list("$work/.git")? { assert !entry.name.starts_with("hotfoot-message") }
+    }
+}
+
+test "a refused later undo move rolls back earlier branch moves" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let work = "${t.path()}/work"
+        let git_dir = a.repo.git_dir.clone()
+        let from = git(work, ["rev-parse", "origin/main"])
+        let to = git(work, ["rev-parse", "HEAD"])
+        assert hotfoot.repo.attempt(work, ["branch", "a-free"]) is .None
+        assert hotfoot.repo.attempt(work, ["worktree", "add", "--quiet", "-b", "blocked", "../tree", "HEAD"]) is .None
+        std.sys.write_text("${t.path()}/tree/f1.txt", "local edits\n")?
+        let last = hotfoot.app.Past { label: "two branches", moves: [
+            hotfoot.app.Move { branch: "refs/heads/a-free", from: from.clone(), to: to.clone() },
+            hotfoot.app.Move { branch: "refs/heads/blocked", from, to },
+        ] }
+        let entries: Vec<hotfoot.app.Past> = [last.clone()]
+        let history = std.json.encode(entries)
+        std.sys.write_text("$git_dir/hotfoot-undo", history)?
+        let refs = git(work, ["for-each-ref", "refs/heads"])
+        let status = git("${t.path()}/tree", ["status", "--porcelain=v2"])
+        a.undo(last)
+        assert a.failed
+        assert git(work, ["for-each-ref", "refs/heads"]) == refs
+        assert git("${t.path()}/tree", ["status", "--porcelain=v2"]) == status
+        assert std.sys.Fs.read_text("${t.path()}/tree/f1.txt")? == "local edits\n"
+        assert std.sys.Fs.read_text("$git_dir/hotfoot-undo")? == history
+    }
+}

@@ -1,0 +1,46 @@
+namespace hotfoot.events_tests
+
+test "key release is ignored and paste fills an open input" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let release = terminal.Event.Key { code: 'q', mods: 0, kind: terminal.KEY_RELEASE }
+        assert hotfoot.events.dispatch(mut a, .Changes, .One(.Changes), release, b"") is .None
+        let press_c = terminal.Event.Key { code: 'c', mods: 0, kind: terminal.KEY_PRESS }
+        std.sys.write_text("${t.path()}/work/a.txt", "changed\n")?
+        a.refresh()
+        let _ = hotfoot.events.dispatch(mut a, .Changes, .One(.Changes), press_c, b"")
+        let rx = b"hello\nworld"
+        let paste = terminal.Event.Paste { span: std.bytes.Span { off: 0, len: 11 } }
+        let _ = hotfoot.events.dispatch(mut a, .Changes, .One(.Changes), paste, rx)
+        assert a.mode is .Ask { input, .. } && input.text == "hello world"
+    }
+}
+
+test "mouse click selects rows and switches focus across a split layout" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.Fs.make_dir_all("$work/src")?
+        std.sys.write_text("$work/src/x.txt", "x\n")?
+        a.refresh()
+        let g = terminal.new_grid(100, 30)
+        hotfoot.view.paint_both(mut g, mut a, .Changes)
+
+        let click_diff = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 60, row: 1, mods: 0 }
+        assert hotfoot.events.dispatch(mut a, .Changes, .Both(40), click_diff, b"") is .Focus(.Diff)
+
+        let scroll_down = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 5, row: 5, mods: 0 }
+        let before = a.cursor
+        let _ = hotfoot.events.dispatch(mut a, .Changes, .Both(40), scroll_down, b"")
+        assert a.cursor == before + 1
+
+        let _ = a.key(.Changes, '?', 0)
+        let help_scroll = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 50, row: 5, mods: 0 }
+        let _ = hotfoot.events.dispatch(mut a, .Changes, .Both(40), help_scroll, b"")
+        assert a.help_top == 1
+    }
+}

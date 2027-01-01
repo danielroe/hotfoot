@@ -1,0 +1,45 @@
+namespace hotfoot.input_tests
+
+test "cursor movement and deletion stay on UTF-8 boundaries" {
+    let f = hotfoot.input.Input.of("a\u{2192}b")
+    assert f.at == 5
+    assert f.key(terminal.KEY_LEFT, 0) == .Editing && f.at == 4
+    assert f.key(terminal.KEY_LEFT, 0) == .Editing && f.at == 1
+    assert f.key(terminal.KEY_DELETE, 0) == .Editing && f.text == "ab" && f.at == 1
+    assert f.key(terminal.KEY_RIGHT, 0) == .Editing && f.at == 2
+    assert f.key(terminal.KEY_BACKSPACE, 0) == .Editing && f.text == "a" && f.at == 1
+}
+
+test "word movement, cuts and line jumps" {
+    let f = hotfoot.input.Input.of("one two three")
+    let _ = f.key(terminal.KEY_LEFT, terminal.MOD_ALT)
+    assert f.at == 8
+    let _ = f.key(terminal.KEY_LEFT, terminal.MOD_ALT)
+    assert f.at == 4
+    let _ = f.key(terminal.KEY_RIGHT, terminal.MOD_ALT)
+    assert f.at == 7
+    let _ = f.key('k', terminal.MOD_CTRL)
+    assert f.text == "one two" && f.at == 7
+    let _ = f.key('w', terminal.MOD_CTRL)
+    assert f.text == "one " && f.at == 4
+    let _ = f.key('a', terminal.MOD_CTRL)
+    assert f.at == 0
+    let _ = f.key('e', terminal.MOD_CTRL)
+    assert f.at == 4
+    let _ = f.key('u', terminal.MOD_CTRL)
+    assert f.text == "" && f.at == 0
+}
+
+test "paste flattens line breaks and control codes are ignored" {
+    let f = hotfoot.input.Input {}
+    f.insert("first\r\nsecond\nthird\rfourth")
+    assert f.text == "first second third fourth"
+    let before = f.text.clone()
+    for code in [0x80u32, 0x9F, 0xE001, 0x07] {
+        assert f.key(code, 0) == .Editing
+    }
+    assert f.text == before
+    assert f.key(terminal.KEY_ENTER, 0) == .Submit
+    assert f.key(terminal.KEY_ESCAPE, 0) == .Cancel
+    assert f.key('c', terminal.MOD_CTRL) == .Cancel
+}

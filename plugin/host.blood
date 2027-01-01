@@ -1,0 +1,658 @@
+/// Serves hotfoot's blocks to Rex. One process and one thread hold every open block: a readiness
+/// queue watches the control pipe and each block's terminal socket. Repositories stay in memory
+/// between blocks, so a reopened one starts from what was last read.
+namespace hotfoot.host
+
+const PIPES: str = "REX_PLUGIN_PIPES"
+const CONTROL: u64 = 0
+const READ_CHUNK: u64 = 65_536
+const MAX_INBOX: u64 = 16_777_216
+const MAX_IDLE_APPS: u64 = 16
+const POLL_NS: u64 = 2_000_000_000
+const ESC_NS: u64 = 25_000_000
+/// How long keys have to rest before a pane gets its new title.
+const NAME_NS: u64 = 80_000_000
+/// How long keys have to rest before the repositories are looked at.
+const REST_NS: u64 = 400_000_000
+/// Two blocks that open together share one read of the repository.
+const FRESH_NS: u64 = 250_000_000
+/// The alternate screen, no cursor, mouse buttons and drags, focus reports and bracketed paste.
+const ENTER: str = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?2004h"
+
+pub struct Block {
+    id: str
+    session: str
+    token: u64
+    pane: hotfoot.app.Pane
+    app: u64
+    fd: i32 = -1
+    stream: u64 = 0
+    /// Bytes written after the token, which `data.closed` has to report.
+    sent: u64 = 0
+    unsent_hello: u64 = 0
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    screen: terminal.Screen
+    active: bool
+    drawn: u64 = 0
+    /// The title that Rex was last given for it.
+    title: str = ""
+    cell: hotfoot.picture.Cell = hotfoot.picture.Cell {}
+    stage: hotfoot.picture.Stage = hotfoot.picture.Stage {}
+}
+
+pub struct Host {
+    control_in: i32
+    control_out: i32
+    endpoint: str = ""
+    inbox: std.bytes.Bytes
+    scratch: std.bytes.Bytes
+    blocks: Vec<Block> = []
+    apps: Vec<hotfoot.app.App> = []
+    /// What the blocks of each app were opened with, at the app's index.
+    keys: Vec<str> = []
+    /// Monotonic touch order for each app, for trimming caches of idle repositories.
+    touched: Vec<u64> = []
+    touch_seq: u64 = 0
+    next_token: u64 = 1
+    polled: u64 = 0
+    /// When a change on disk last made it look at a repository.
+    looked: u64 = 0
+    typed: u64 = 0
+    /// An animation is on screen.
+    moving: bool = false
+    /// A pane needs another title once the keys rest.
+    naming: bool = false
+    done: bool = false
+}
+
+/// The two descriptors Rex passes, the one to read first.
+pub fn pipes() -> Option<(i32, i32)> needs { std.sys.Env } {
+    let .Some(named) = std.sys.Env.var(PIPES) else { return .None }
+    let parts = named.split(",")
+    if parts.len() != 2 { return .None }
+    let read = std.num.parse_u64(parts[0].trim()) ?? 0
+    let write = std.num.parse_u64(parts[1].trim()) ?? 0
+    if read <= 2 || write <= 2 { return .None }
+    .Some((read.to_i32(), write.to_i32()))
+}
+
+priv fn look() -> terminal.Look {
+    terminal.Look { theme: .Dark, depth: .Truecolor }
+}
+
+/// Rex keeps a plugin's standard error in the server log.
+priv fn log(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hotfoot: $text")
+}
+
+pub fn run(control_in: i32, control_out: i32) -> u8 needs { std.sys.Host, std.os.Libc } {
+    // git and hx must not hold the pipes open after the plugin ends.
+    for fd in [control_in, control_out] {
+        if (try std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)) is .Err(e) { log("cloexec($fd): ${e.code}") }
+    }
+    let h = Host { control_in, control_out, inbox: std.bytes.Bytes.with_capacity(READ_CHUNK), scratch: std.bytes.Bytes.zeroed(READ_CHUNK) }
+    let jobs: Vec<hotfoot.jobs.Job> = Vec.new_linear()
+    defer hotfoot.jobs.abandon(move jobs)
+    let watcher = hotfoot.watcher.open()
+    defer hotfoot.watcher.Watcher.close(move watcher)
+    let poll = try { std.sys.Poll.open()? } catch { e => { log("no poller: ${e.kind}"); return 1 } }
+    defer { if (try std.sys.Poll.close(mut poll)) is .Err(e) { log("poller close: ${e.kind}") } }
+    watch(mut poll, control_in, CONTROL, false)
+    let events: Vec<std.sys.PollEvent> = []
+    while !h.done {
+        try { let _ = std.sys.Poll.wait(mut poll, mut events, wait_for(h, hotfoot.jobs.patience(jobs), watcher.active()))? } catch {
+            e => { log("poll failed: ${e.kind}"); break }
+        }
+        for e in events {
+            if e.token.raw == CONTROL {
+                read_control(mut h, mut poll, mut jobs)
+            } else if h.blocks.find_index({ b => b.token == e.token.raw }) is .Some(i) {
+                serve_block(mut h, mut poll, mut jobs, i, e)
+            }
+        }
+        if events.len() == 0 { expire(mut h, mut poll, mut jobs) }
+        for f in hotfoot.jobs.take_finished(mut jobs) {
+            let app = settle(mut h, mut jobs, f)
+            look_up(mut h, mut jobs, app)
+        }
+        close_popups(mut h, mut jobs)
+        for i in 0..h.apps.len() { if h.apps[i].moved_on() && hotfoot.jobs.has(jobs, i, .Show) { look_up(mut h, mut jobs, i) } }
+        for i in 0..h.apps.len() { if h.apps[i].found { watcher.watch_repo(h.apps[i].repo) } }
+        poll_apps(mut h, mut jobs, mut watcher)
+        animate(mut h)
+        redraw(mut h, mut poll)
+        name_panes(mut h, mut jobs)
+    }
+    0
+}
+
+/// How long to sleep: until a job or an escape key can have finished, or until the next look at
+/// the repositories on screen. With nothing on screen, until Rex says something.
+priv fn wait_for(h: Host, job: Option<u64>, watching: bool) -> Option<u64> {
+    if h.moving { return .Some(std.num.min<u64>(job ?? hotfoot.app.FRAME_NS, hotfoot.app.FRAME_NS)) }
+    if job is .Some(_) { return job }
+    if h.naming { return .Some(NAME_NS) }
+    let open = false
+    for b in h.blocks {
+        if b.fd < 0 { continue }
+        if b.screen.esc_due != 0 { return .Some(ESC_NS) }
+        open = true
+    }
+    if !open { .None } else if watching { .Some(hotfoot.watcher.TICK_NS) } else { .Some(POLL_NS) }
+}
+
+priv fn poll_apps(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, mut watcher: hotfoot.watcher.Watcher) needs { std.sys.Host, std.os.Libc } {
+    let now = std.sys.Clock.now()
+    let changed = watcher.drain()
+    if changed.len() > 0 {
+        for i in 0..h.apps.len() { if hotfoot.watcher.matches_repo(changed, h.apps[i].repo) { h.apps[i].stirred = true } }
+    }
+    if std.u64.saturating_sub(now, h.typed) < REST_NS { return }
+    let timed = std.u64.saturating_sub(now, h.polled) >= watcher.patience()
+    if timed { h.polled = now }
+    if !timed && std.u64.saturating_sub(now, h.looked) < hotfoot.watcher.GAP_NS { return }
+    for i in 0..h.apps.len() {
+        if !(timed || h.apps[i].stirred) || h.blocks.find_index({ b => b.app == i && b.fd >= 0 }) is .None { continue }
+        h.looked = now
+        h.apps[i].stirred = false
+        h.apps[i].poll_due = true
+        look_up(mut h, mut jobs, i)
+    }
+}
+
+const NAME: str = "rex.call('session.attach', { session_id = rex.args.session })
+local _, err = rex.call('session.set_block_label', { session_id = rex.args.session, block_id = rex.args.block, label = rex.args.label })
+if err then error(err, 0) end"
+
+/// Tells Rex what the panes show, one at a time.
+priv fn name_panes(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>) needs { std.sys.Host } {
+    h.naming = false
+    let rested = std.u64.saturating_sub(std.sys.Clock.now(), h.typed) >= NAME_NS
+    for i in 0..h.blocks.len() {
+        let app = h.blocks[i].app
+        if h.blocks[i].fd < 0 || !h.apps[app].titled { continue }
+        let title = h.apps[app].title(h.blocks[i].pane)
+        if title == h.blocks[i].title { continue }
+        h.naming = true
+        if !rested || hotfoot.jobs.has(jobs, app, .Title) { continue }
+        h.blocks[i].title = title.clone()
+        rex(mut h, mut jobs, app, .Title, NAME, [("session", h.blocks[i].session.clone()), ("block", h.blocks[i].id.clone()), ("label", title)])
+    }
+}
+
+priv fn animate(mut h: Host) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    h.moving = false
+    for i in 0..h.apps.len() {
+        if h.blocks.find_index({ b => b.app == i && b.fd >= 0 }) is .Some(_) && h.apps[i].tick(now) { h.moving = true }
+    }
+}
+
+/// Closes the popups whose question was answered in the pane, or whose panes are gone.
+priv fn close_popups(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>) needs { std.sys.Host } {
+    for i in 0..h.apps.len() {
+        if !hotfoot.jobs.has(jobs, i, .Popup) { continue }
+        if h.apps[i].popup == .Open && h.blocks.find_index({ b => b.app == i && b.fd >= 0 }) is .Some(_) { continue }
+        if h.apps[i].popup == .Open { h.apps[i].popup = .Ready; h.apps[i].mode = .Browse }
+        hotfoot.jobs.close_popup(mut jobs, i)
+        h.apps[i].clean_popup()
+    }
+}
+
+/// Starts the background tasks that `app` wants and that aren't running.
+priv fn look_up(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, app: u64) needs { std.sys.Host } {
+    if h.apps[app].moved_on() { hotfoot.jobs.drop_slow(mut jobs, app) }
+    for task in hotfoot.jobs.BACKGROUND {
+        if hotfoot.jobs.has(jobs, app, task) { continue }
+        if h.apps[app].wants(task) is .Run { task, argv } {
+            let words = argv.clone()
+            if task == .Popup { h.apps[app].popup = .Open; words[0] = find_rex() }
+            start(mut h, mut jobs, app, task, words)
+        }
+    }
+}
+
+priv fn start(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, app: u64, task: hotfoot.app.Task, argv: Vec<str>) needs { std.sys.Host } {
+    let failed = hotfoot.jobs.start(mut jobs, app, task, hotfoot.repo.program(h.apps[app].repo.root, argv))
+    if failed is .Some(f) { let _ = settle(mut h, mut jobs, f) }
+}
+
+/// Hands a finished job to its app and starts what comes after it. Answers the app now on screen.
+priv fn settle(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, f: hotfoot.jobs.Finished) -> u64 needs { std.sys.Host } {
+    match h.apps[f.app].finished(f.task, f.ok, f.stdout, f.stderr) {
+        .Run { task, argv } => { start(mut h, mut jobs, f.app, task, argv); f.app }
+        .Go(path) => go(mut h, f.app, path),
+        _ => f.app,
+    }
+}
+
+/// Shows the worktree at `path` in the panes of the app numbered `app`.
+priv fn go(mut h: Host, app: u64, path: str) -> u64 needs { std.sys.Host } {
+    let group = h.keys[app].split("\0")[0].clone()
+    let next = app_for(mut h, group, path)
+    for k in 0..h.blocks.len() {
+        if h.blocks[k].app == app { h.blocks[k].app = next; h.blocks[k].drawn = 0; h.blocks[k].title = "" }
+    }
+    h.apps[next].refresh()
+    next
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, writable: bool) needs { std.sys.Poll, std.sys.Stdio } {
+    let interest = std.sys.Interest.of(.Readable)
+    if writable { interest = interest.with(.Writable) }
+    let tag = std.sys.Token { raw: token }
+    if (try std.sys.Poll.modify(mut poll, fd, tag, interest)) is .Err(_) {
+        if (try std.sys.Poll.register(mut poll, fd, tag, interest)) is .Err(e) { log("poll register($fd): ${e.kind}") }
+    }
+}
+
+/// Reads once onto the end of `into`: the byte count, 0 at the end, `None` with nothing to read.
+priv fn read_onto(fd: i32, mut scratch: std.bytes.Bytes, mut into: std.bytes.Bytes) -> Option<u64> needs { std.os.Libc } {
+    let n = try { std.os.Libc.read(fd, mut scratch.slice_mut(0, READ_CHUNK))? } catch {
+        e => return if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .None } else { .Some(0) },
+    }
+    into.push_bytes(scratch.view_range(0, n.to_u64()))
+    .Some(n.to_u64())
+}
+
+priv fn send(mut h: Host, line: str) needs { std.os.Libc } {
+    let data = std.bytes.Bytes.with_capacity(line.len() + 1)
+    data.push_str(line)
+    data.push_byte('\n')
+    let at: u64 = 0
+    while at < data.len() {
+        at += try { std.os.Libc.write(h.control_out, data.view_range(at, data.len()))?.to_u64() } catch {
+            e => if e.code == std.os.EINTR { 0 } else { h.done = true; return },
+        }
+    }
+}
+
+priv fn read_control(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs.Job>) needs { std.sys.Host, std.os.Libc } {
+    match read_onto(h.control_in, mut h.scratch, mut h.inbox) {
+        .None => return,
+        .Some(n) => if n == 0 { h.done = true; return },
+    }
+    let used: u64 = 0
+    while !h.done {
+        let end = std.bytes.find_byte(h.inbox.view_of(), used, h.inbox.len(), '\n')
+        if end >= h.inbox.len() { break }
+        let parsed = try hotfoot.protocol.parse(h.inbox.view_range(used, end))
+        used = end + 1
+        match parsed {
+            .Ok(m) => handle(mut h, mut poll, mut jobs, m),
+            .Err(e) => log("could not read a message from Rex: ${e.format()}"),
+        }
+    }
+    h.inbox.consume(used)
+    if h.inbox.len() > MAX_INBOX {
+        log("control message exceeded ${MAX_INBOX} bytes; closing")
+        h.done = true
+    }
+}
+
+priv fn index_of(h: Host, block: str) -> Option<u64> {
+    h.blocks.find_index { b => b.id == block }
+}
+
+priv fn handle(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs.Job>, m: hotfoot.protocol.Message) needs { std.sys.Host, std.os.Libc } {
+    let id = m.id ?? 0
+    match m.kind {
+        "hello" => {
+            h.endpoint = m.data_endpoint.clone()
+            send(mut h, hotfoot.protocol.welcome(m.api_revision))
+        }
+        "ping" | "block.snapshot" => send(mut h, hotfoot.protocol.reply(id)),
+        "block.event" => send(mut h, hotfoot.protocol.ack(m.block_id, m.seq)),
+        "block.create" | "block.restore" => {
+            create(mut h, m)
+            send(mut h, hotfoot.protocol.reply(id))
+        }
+        "terminal.open" => match index_of(h, m.block_id) {
+            .Some(i) => open_terminal(mut h, mut poll, i, m),
+            .None => send(mut h, hotfoot.protocol.refuse(id, "not_found", "there is no such block")),
+        },
+        "block.call" => if index_of(h, m.block_id) is .Some(i) && hotfoot.protocol.key_of(m.method) is .Some(key) {
+            let effect = h.apps[h.blocks[i].app].command(h.blocks[i].pane, key)
+            perform(mut h, mut poll, mut jobs, i, effect)
+            close_popups(mut h, mut jobs)
+            let app = h.blocks[i].app
+            look_up(mut h, mut jobs, app)
+            send(mut h, hotfoot.protocol.answer(id))
+        } else {
+            send(mut h, hotfoot.protocol.refuse(id, "not_found", "hotfoot has no method ${m.method}"))
+        },
+        "block.close" => {
+            if index_of(h, m.block_id) is .Some(i) {
+                hang_up(mut h.blocks[i], mut poll)
+                if (try h.blocks.remove(i)) is .Err(_) { log("block missing at $i") }
+                trim_idle_apps(mut h, jobs)
+            }
+            send(mut h, hotfoot.protocol.reply(id))
+        }
+        "shutdown" => {
+            for i in 0..h.blocks.len() { hang_up(mut h.blocks[i], mut poll) }
+            send(mut h, "{\"type\":\"bye\",\"reason\":\"shutdown\"}")
+            h.done = true
+        }
+        "reply" => (),
+        other => if m.id is .Some(_) {
+            send(mut h, hotfoot.protocol.refuse(id, "unsupported", "hotfoot does not answer $other"))
+        },
+    }
+}
+
+priv fn trim_idle_apps(mut h: Host, jobs: Vec<hotfoot.jobs.Job>) {
+    let idle: Vec<(u64, u64)> = []
+    for i in 0..h.apps.len() {
+        if h.blocks.find_index({ b => b.app == i }) is .Some(_) { continue }
+        let busy = false
+        for task in hotfoot.jobs.BACKGROUND { if hotfoot.jobs.has(jobs, i, task) { busy = true } }
+        if !busy && h.apps[i].busy is .None { idle.push((h.touched[i], i)) }
+    }
+    if idle.len() <= MAX_IDLE_APPS { return }
+    idle.sort_by { a, b => a.0.cmp(b.0) }
+    for k in 0..idle.len() - MAX_IDLE_APPS { h.apps[idle[k].1].trim_cache() }
+}
+
+/// The app that shows `cwd` for the blocks of `group`, made if there is none.
+priv fn app_for(mut h: Host, group: str, cwd: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    h.touch_seq += 1
+    let key = "$group\0$cwd"
+    if h.keys.find_index({ k => k == key }) is .Some(i) {
+        h.touched[i] = h.touch_seq
+        return i
+    }
+    h.keys.push(key)
+    h.touched.push(h.touch_seq)
+    let a = hotfoot.app.App.new(cwd)
+    a.popups = true
+    a.titled = true
+    a.wanted = hotfoot.editor.wanted()
+    h.apps.push(a)
+    h.apps.len() - 1
+}
+
+priv fn create(mut h: Host, m: hotfoot.protocol.Message) needs { std.sys.Env, std.sys.Fs } {
+    let options = hotfoot.protocol.options_of(m)
+    let cwd = if options.cwd.len() > 0 { options.cwd.clone() } else { std.sys.Env.var("HOME") ?? "/" }
+    let app = app_for(mut h, options.group, cwd)
+    let pane = if m.flavor == "diff" { hotfoot.app.Pane.Diff } else { hotfoot.app.Pane.Changes }
+    h.blocks.push(Block {
+        id: m.block_id.clone(), session: m.session_id.clone(), token: h.next_token, pane, app,
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+        screen: terminal.Screen.new(look(), 80, 24), active: pane == .Changes,
+    })
+    h.next_token += 1
+}
+
+priv fn open_terminal(mut h: Host, mut poll: std.sys.Poller, i: u64, m: hotfoot.protocol.Message) needs { std.sys.Host, std.os.Libc } {
+    let id = m.id ?? 0
+    let endpoint = h.endpoint.clone()
+    hang_up(mut h.blocks[i], mut poll)
+    let hello = try { hotfoot.protocol.stream_hello(m.token)? } catch {
+        std.Malformed { .. } => { send(mut h, hotfoot.protocol.refuse(id, "invalid_argument", "the token is not 16 bytes of base64url")); return },
+    }
+    let fd = try { std.os.into_raw(std.sys.Unix.connect(endpoint)?) } catch {
+        e => { send(mut h, hotfoot.protocol.refuse(id, "internal", "could not connect the stream: ${e.kind}")); return },
+    }
+    if (try std.os.fcntl_nonblocking(fd, true)) is .Err(e) { log("nonblocking($fd): ${e.code}") }
+    send(mut h, hotfoot.protocol.reply(id))
+    attach(mut h.blocks[i], fd, m.stream_id ?? 0, m.size ?? hotfoot.protocol.Size {}, hello)
+    flush(mut h.blocks[i], mut poll)
+    let app = h.blocks[i].app
+    if std.u64.saturating_sub(std.sys.Clock.now(), h.apps[app].read_at) > FRESH_NS {
+        // Until now no pane of it was open.
+        if h.blocks.find_index({ b => b.app == app && b.id != m.block_id && b.fd >= 0 }) is .None { h.apps[app].set_away(true) }
+        h.apps[app].refresh()
+        h.apps[app].set_away(false)
+    }
+    h.polled = 0
+}
+
+priv fn attach(mut b: Block, fd: i32, stream: u64, size: hotfoot.protocol.Size, hello: [u8]) {
+    b.fd = fd
+    b.stream = stream
+    b.sent = 0
+    b.unsent_hello = hello.len()
+    b.drawn = 0
+    b.stage = hotfoot.picture.Stage {}
+    note_cell(mut b, size)
+    b.rx.clear()
+    b.tx.clear()
+    b.tx.push_bytes(hello)
+    b.tx.push_str(ENTER)
+    b.screen = terminal.Screen.new(look(), size.columns.to_u16(), size.rows.to_u16())
+}
+
+priv fn note_cell(mut b: Block, s: hotfoot.protocol.Size) {
+    if s.cell_width > 0 && s.cell_height > 0 { b.cell = hotfoot.picture.Cell { w: s.cell_width, h: s.cell_height } }
+}
+
+priv fn hang_up(mut b: Block, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    if b.fd < 0 { return }
+    if (try std.sys.Poll.deregister(mut poll, b.fd)) is .Err(e) && e.kind != .NotFound { log("poll deregister(${b.fd}): ${e.kind}") }
+    let fd = std.os.from_raw(b.fd)
+    std.sys.Net.close_quiet(move fd)
+    b.fd = -1
+}
+
+/// Draws every open block whose app has changed since it was last drawn.
+priv fn redraw(mut h: Host, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    for i in 0..h.blocks.len() {
+        let app = h.blocks[i].app
+        if h.blocks[i].fd < 0 { continue }
+        if h.blocks[i].pane == .Changes { h.blocks[i].tx.push_str(h.apps[app].report()) }
+        if h.blocks[i].drawn != h.apps[app].rev { draw(mut h.blocks[i], mut h.apps[app]) }
+        flush(mut h.blocks[i], mut poll)
+    }
+}
+
+priv fn draw(mut b: Block, mut a: hotfoot.app.App) {
+    a.cell = b.cell
+    a.graphics = true
+    hotfoot.view.paint_pane(mut b.screen.grid, mut a, b.pane, b.active)
+    b.screen.dirty = true
+    let n = b.screen.present(a.rev)
+    b.tx.push_bytes(b.screen.out.view_range(0, n))
+    b.stage.show(a.placed, a.pictures, mut b.tx)
+    b.drawn = a.rev
+}
+
+/// Writes what the socket takes now and watches for room when some is left.
+priv fn flush(mut b: Block, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    let at: u64 = 0
+    let broken = false
+    while at < b.tx.len() {
+        at += try { std.os.Libc.write(b.fd, b.tx.view_range(at, b.tx.len()))?.to_u64() } catch {
+            e => if e.code == std.os.EINTR { 0 } else if e.code == std.os.EAGAIN { break } else { broken = true; break },
+        }
+    }
+    b.tx.consume(at)
+    let hello = std.num.min<u64>(at, b.unsent_hello)
+    b.unsent_hello -= hello
+    b.sent += at - hello
+    if broken { hang_up(mut b, mut poll); return }
+    watch(mut poll, b.fd, b.token, b.tx.len() > 0)
+}
+
+priv fn serve_block(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs.Job>, i: u64, e: std.sys.PollEvent)
+    needs { std.sys.Host, std.os.Libc }
+{
+    if h.blocks[i].fd < 0 || !(e.readable || e.hangup) { return }
+    if read_onto(h.blocks[i].fd, mut h.scratch, mut h.blocks[i].rx) is .Some(n) && n == 0 {
+        hang_up(mut h.blocks[i], mut poll)
+        return
+    }
+    let typed = std.bytes.Bytes.new()
+    if !take_frames(mut h.blocks[i], mut typed) {
+        hang_up(mut h.blocks[i], mut poll)
+        return
+    }
+    if typed.len() > 0 { type_into(mut h, mut poll, mut jobs, i, typed.view_of()) }
+}
+
+/// Applies the whole frames received and collects their input. False when the stream makes no sense.
+priv fn take_frames(mut b: Block, mut typed: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    loop {
+        match hotfoot.protocol.next_frame(b.rx.view_of(), at) {
+            .Frame(f) => {
+                if f.kind == hotfoot.protocol.FRAME_INPUT {
+                    typed.push_bytes(b.rx.view_range(f.from, f.to))
+                } else if f.kind == hotfoot.protocol.FRAME_RESIZE
+                    && hotfoot.protocol.resize_of(b.rx.view_range(f.from, f.to)) is .Some(s)
+                {
+                    b.screen.fit(s.columns.to_u16(), s.rows.to_u16())
+                    note_cell(mut b, s)
+                    b.drawn = 0
+                }
+                at = f.to
+            }
+            .Partial => break,
+            .Broken => return false,
+        }
+    }
+    b.rx.consume(at)
+    true
+}
+
+/// Takes an escape key as typed once nothing has followed it.
+priv fn expire(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs.Job>) needs { std.sys.Host, std.os.Libc } {
+    for i in 0..h.blocks.len() {
+        if i < h.blocks.len() && h.blocks[i].fd >= 0 && h.blocks[i].screen.esc_due != 0 { type_into(mut h, mut poll, mut jobs, i, b"") }
+    }
+}
+
+priv fn type_into(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs.Job>, i: u64, bytes: [u8]) needs { std.sys.Host, std.os.Libc } {
+    h.typed = std.sys.Clock.now()
+    h.blocks[i].screen.keys_from_start()
+    let pane = h.blocks[i].pane
+    loop {
+        let ev = h.blocks[i].screen.read_event(bytes)
+        if ev is .None { break }
+        if ev is .Focus { gained } {
+            set_active(mut h, i, gained)
+            let app = h.blocks[i].app
+            h.apps[app].set_away(h.blocks.find_index({ b => b.app == app && b.active && b.fd >= 0 }) is .None)
+            continue
+        }
+        if ev is .Key { .. } | .Mouse { .. } { set_active(mut h, i, true) }
+        let app = h.blocks[i].app
+        let effect = hotfoot.events.dispatch(mut h.apps[app], pane, .One(pane), ev, h.blocks[i].screen.rx.view_of())
+        perform(mut h, mut poll, mut jobs, i, effect)
+        let current = h.blocks[i].app
+        look_up(mut h, mut jobs, current)
+        if h.blocks[i].fd < 0 { break }
+    }
+}
+
+/// The focused pane has the bright cursor. Its sibling keeps a dim one.
+priv fn set_active(mut h: Host, i: u64, on: bool) {
+    if h.blocks[i].active == on { return }
+    h.blocks[i].active = on
+    h.blocks[i].drawn = 0
+    if !on { return }
+    for k in 0..h.blocks.len() {
+        if k != i && h.blocks[k].app == h.blocks[i].app && h.blocks[k].active {
+            h.blocks[k].active = false
+            h.blocks[k].drawn = 0
+        }
+    }
+}
+
+const FOCUS: str = "rex.call('session.attach', { session_id = rex.args.session })
+local _, err = rex.call('session.focus_block', { session_id = rex.args.session, block_id = rex.args.block })
+if err then error(err, 0) end"
+
+/// For a block whose terminal was never opened, which has no stream to end.
+const CLOSE: str = "rex.call('session.attach', { session_id = rex.args.session })
+rex.call('block.close', { session_id = rex.args.session, block_id = rex.args.block })"
+
+/// Runs a command on top of the panes. `argv` is a JSON array of command words.
+const LAYER: str = "rex.call('session.attach', { session_id = rex.args.session })
+local argv = { '/usr/bin/env', 'PATH=' .. rex.args.path }
+for _, word in ipairs(rex.args.argv) do argv[#argv + 1] = word end
+local _, err = rex.call('session.new_layer', {
+  session_id = rex.args.session, bounds = { 0, 0, 1, 1 }, focus = true,
+  layout = rex.layout.block{
+    flavor = 'com.superlogical.terminal.shell', label = rex.args.label,
+    options = { command = argv, cwd = rex.args.cwd, shell = 'none' },
+  },
+})
+if err then error(err, 0) end"
+
+priv fn perform(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs.Job>, i: u64, effect: hotfoot.app.Effect) needs { std.sys.Host, std.os.Libc } {
+    let app = h.blocks[i].app
+    match effect {
+        .None => (),
+        .Quit => for k in 0..h.blocks.len() {
+            if h.blocks[k].app != app { continue }
+            if h.blocks[k].fd < 0 {
+                rex(mut h, mut jobs, app, .Rex, CLOSE, [("session", h.blocks[k].session.clone()), ("block", h.blocks[k].id.clone())])
+            } else {
+                send(mut h, hotfoot.protocol.closed(h.blocks[k].id, h.blocks[k].stream, h.blocks[k].sent))
+                hang_up(mut h.blocks[k], mut poll)
+            }
+        },
+        .Focus(pane) => {
+            let other = h.blocks.find_index({ b => b.app == app && b.pane == pane })
+            if other is .Some(k) {
+                set_active(mut h, k, true)
+                rex(mut h, mut jobs, app, .Rex, FOCUS, [("session", h.blocks[k].session.clone()), ("block", h.blocks[k].id.clone())])
+            }
+        }
+        .Open { path, line } => {
+            let editor = h.apps[app].editor()
+            layer(mut h, mut jobs, i, hotfoot.editor.name(editor), hotfoot.editor.open(editor, path, line))
+        }
+        .Go(path) => { let _ = go(mut h, app, path) }
+        .Shell { label, argv } => layer(mut h, mut jobs, i, label, argv),
+        .Run { task, argv } => start(mut h, mut jobs, app, task, argv),
+    }
+}
+
+/// Encodes the JSON arguments for `LAYER`.
+pub fn layer_args(session: str, cwd: str, label: str, argv: Vec<str>, path: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("session", session)
+        w.field_str("cwd", cwd)
+        w.field_str("label", label)
+        w.field_array("argv") { mut w => for word in argv { w.str(word) } }
+        w.field_str("path", path)
+    }
+    w.finish()
+}
+
+priv fn layer(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, i: u64, label: str, argv: Vec<str>) needs { std.sys.Host } {
+    let app = h.blocks[i].app
+    let json = layer_args(h.blocks[i].session, h.apps[app].repo.root, label, argv, std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+    rex_json(mut h, mut jobs, app, .Rex, LAYER, json)
+}
+
+/// Where Rex for Mac keeps its command, under the home directory.
+const MAC_REX: str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
+
+/// The `rex` command. Rex sets `REX_BIN_DIR` in terminals but not for plugins.
+pub fn find_rex() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("REX_BIN_DIR") is .Some(dir) { dirs.push(dir.clone()) }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if dir.len() > 0 { dirs.push(dir.clone()) } }
+    if std.sys.Env.var("HOME") is .Some(home) { dirs.push("$home/$MAC_REX") }
+    for dir in dirs { if std.sys.Fs.exists("$dir/rex") ?? false { return "$dir/rex" } }
+    "rex"
+}
+
+/// Runs a Lua script against the Rex server with the named string arguments.
+priv fn rex(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, app: u64, task: hotfoot.app.Task, script: str, args: Vec<(str, str)>) needs { std.sys.Host } {
+    let w = std.json.Writer.new()
+    w.object { mut w => for (name, value) in args { w.field_str(name, value) } }
+    rex_json(mut h, mut jobs, app, task, script, w.finish())
+}
+
+priv fn rex_json(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, app: u64, task: hotfoot.app.Task, script: str, json: str) needs { std.sys.Host } {
+    let cmd = std.sys.command(find_rex())
+    for a in ["do", "--eval", script.clone(), "--args", json.clone()] { std.sys.arg(mut cmd, a) }
+    if hotfoot.jobs.start(mut jobs, app, task, cmd) is .Some(f) { let _ = settle(mut h, mut jobs, f) }
+}

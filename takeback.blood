@@ -1,0 +1,52 @@
+/// Pulling when the remote branch has older versions of commits that were rewritten here. git takes
+/// the two for the same and can go back to the older one, so this asks what to keep.
+namespace hotfoot.app
+
+pub fn App.ask_pull(mut a: App) {
+    let r = a.repo.rewritten
+    let changed: u64 = 0
+    let added: u64 = 0
+    let known = false
+    let mixed = false
+    for c in a.repo.commits {
+        if !c.unpushed { break }
+        if c.older { known = true; if !c.kept { changed += 1 } } else { added += 1; if known { mixed = true } }
+    }
+    let there = a.repo.upstream.clone()
+    let choices: Vec<hotfoot.pick.Choice> = [choice('P', "keep yours and replace those")]
+    // New commits under a rewritten one can't be taken along in one piece.
+    if !mixed {
+        // What is lost comes first, as a narrow pane cuts off the end.
+        let without = if changed == 0 { "take those" } else { "undo your changes to $changed: take those" }
+        let along = if added == 0 { "" } else { ", $added new on top" }
+        choices.push(choice('u', "$without$along"))
+    }
+    if r.theirs > 0 || mixed { choices.push(choice('g', "let git sort it out: pull --rebase")) }
+    choices.push(choice('f', "look for newer ones"))
+    let new = if r.theirs == 0 { "only older versions" } else { "${r.theirs} new, and older versions" }
+    a.mode = .Menu { title: "$there has $new", choices, menu: .Pull }
+}
+
+pub fn App.pull_action(mut a: App, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let there = if a.repo.upstream_head.len() > 0 { a.repo.upstream_head.clone() } else { a.repo.upstream.clone() }
+    match key {
+        'P' => a.push(),
+        'f' => a.read_all(),
+        'g' => a.begin([pull_step()], "Pulled"),
+        'u' => {
+            let done = "Now as on ${a.repo.upstream}"
+            let .Some(i) = a.repo.commits.find_index({ c => c.older }) else { return .None }
+            if i == 0 {
+                // With the same files nothing has to move, and what is staged stays staged. Otherwise git
+                // keeps uncommitted changes, or refuses.
+                let trees = a.read(["rev-parse", "HEAD^{tree}", "$there^{tree}"]).split("\n")
+                let how = if trees.len() == 2 && trees[0] == trees[1] { "--soft" } else { "--keep" }
+                return a.begin([act(.Pull, ["git", "reset", how, there])], done)
+            }
+            a.begin([act(.Pull, ["git", "-c", "core.editor=true", "rebase", "--autostash", "--onto", there, a.repo.commits[i].hash.clone()])], "$done, with yours on top")
+        }
+        _ => .None,
+    }
+}
+
+pub fn pull_step() -> Step { act(.Pull, ["git", "-c", "core.editor=true", "pull", "--rebase", "--autostash"]) }

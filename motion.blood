@@ -1,0 +1,314 @@
+/// Short animations for what has just changed: commits that arrive, leave, are signed or pushed, and
+/// checks that pass. `git config hotfoot.motion false` turns them off.
+namespace hotfoot.app
+
+pub const FRAME_NS: u64 = 33_000_000
+const SETTLE_NS: u64 = 450_000_000
+const COOL_NS: u64 = 700_000_000
+const CHEER_NS: u64 = 900_000_000
+const FLASH_NS: u64 = 350_000_000
+const FADE_NS: u64 = 250_000_000
+const GLOW_NS: u64 = 700_000_000
+const ALARM_NS: u64 = 900_000_000
+/// How long each check that has come in takes to get its dot.
+const DOT_NS: u64 = 90_000_000
+/// A push passes commits more slowly, so that the name of the remote branch can be seen to climb.
+const CLIMB_NS: u64 = 170_000_000
+const LONGEST_CLIMB_NS: u64 = 1_200_000_000
+/// How long after the first row the last one starts, at most, and each one after the other.
+const SPREAD_NS: u64 = 500_000_000
+const STEP_NS: u64 = 45_000_000
+const MOST_ROWS: u64 = 60
+
+/// Rows that change one after the other, from `at`.
+pub struct Wave {
+    pub hashes: Vec<str> = []
+    pub at: u64 = 0
+    /// The time from one row to the next, and from the first to the last at most.
+    pub step: u64 = STEP_NS
+    pub spread: u64 = SPREAD_NS
+}
+
+pub struct Motion {
+    pub clock: u64 = 0
+    pub fresh: Wave = Wave {}
+    /// Commits that a push has just reached, the oldest first.
+    pub cooled: Wave = Wave {}
+    /// Commits that are gone, and are drawn until they have dissolved.
+    pub gone: Wave = Wave {}
+    pub ghosts: Vec<hotfoot.repo.Commit> = []
+    /// Files that have just come into a list, by area and path.
+    pub landed: Wave = Wave {}
+    /// How many checks had ended before the last answer, and when that came, or 0.
+    pub dots_from: u64 = 0
+    pub dots_at: u64 = 0
+    /// When a check was last seen to fail, or 0.
+    pub alarm_at: u64 = 0
+    /// When the last check of the pull request passed, or 0.
+    pub cheer_at: u64 = 0
+    /// When the commits that a question is about began to fade, or 0 before the first frame of that.
+    pub fade_at: u64 = 0
+    /// How many commits the signing in progress has signed, and when that last went up.
+    pub signed: u64 = 0
+    pub signed_at: u64 = 0
+    /// The commits just signed, until git has checked them.
+    pub vouched: Vec<str> = []
+}
+
+priv fn Wave.stagger(w: Wave) -> u64 { std.num.min<u64>(w.step, w.spread / std.num.max<u64>(w.hashes.len(), 1)) }
+
+/// How far the row of `hash` is, in thousandths, or `None` when it isn't in the wave or is done.
+priv fn Wave.part(w: Wave, hash: str, now: u64, length: u64) -> Option<u64> {
+    let i = w.hashes.find_index({ h => h == hash })?
+    let past = std.u64.saturating_sub(now, w.at + w.stagger() * i) * 1000 / length
+    if past >= 1000 { .None } else { .Some(past) }
+}
+
+priv fn Wave.over(w: Wave, now: u64, length: u64) -> bool { now >= w.at + w.stagger() * w.hashes.len() + length }
+
+priv fn key_of_commit(c: hotfoot.repo.Commit) -> str { "${c.author}\0${c.subject}" }
+
+/// Finds what has changed since `was`, unless that is another branch.
+pub fn App.greet(mut a: App, was: hotfoot.repo.Snapshot) {
+    a.land(was)
+    if a.repo.operation != .None { return }
+    let keys: Vec<str> = []
+    // A rebased commit gets a new hash, but isn't new.
+    for c in a.repo.commits { keys.push(key_of_commit(c)) }
+    a.note_unseen(keys)
+    if a.known_branch != a.repo.branch {
+        a.motion.fresh = Wave {}
+        a.motion.cooled = Wave {}
+        a.motion.gone = Wave {}
+        a.motion.ghosts.clear()
+    } else if a.repo.motion {
+        let last: u64 = 0
+        for i in 0..keys.len() { if a.known.contains(keys[i]) { last = i } }
+        let fresh: Vec<str> = []
+        for i in 0..std.num.min<u64>(last, MOST_ROWS) { if !a.known.contains(keys[i]) { fresh.push(a.repo.commits[i].hash.clone()) } }
+        if fresh.len() > 0 { a.motion.fresh = Wave { hashes: fresh, at: a.read_at } }
+        else if was.branch == a.repo.branch && was.operation == .None { a.part_with(was, keys) }
+        if was.branch == a.repo.branch { a.cool(was) }
+        a.motion.clock = a.read_at
+    }
+    a.known = Set.new()
+    for k in keys { let _ = a.known.insert(k.clone()) }
+    a.known_branch = a.repo.branch.clone()
+}
+
+/// Finds the files that weren't in the same list in `was`.
+priv fn App.land(mut a: App, was: hotfoot.repo.Snapshot) {
+    if !a.repo.motion || was.root != a.repo.root || was.branch != a.repo.branch { return }
+    let there: Set<str> = Set.new()
+    for f in was.files { let _ = there.insert("${f.area}:${f.path}") }
+    let new: Vec<str> = []
+    for f in a.repo.files { if !there.contains("${f.area}:${f.path}") { new.push("${f.area}:${f.path}") } }
+    if new.len() == 0 || new.len() > MOST_ROWS { return }
+    a.motion.landed = Wave { hashes: new, at: a.read_at }
+    a.motion.clock = a.read_at
+}
+
+/// Keeps the newest commits of `was` that are gone, to dissolve.
+priv fn App.part_with(mut a: App, was: hotfoot.repo.Snapshot, keys: Vec<str>) {
+    let gone: Vec<hotfoot.repo.Commit> = []
+    for c in was.commits {
+        if a.repo.commits.find_index({ n => n.hash == c.hash }) is .Some(_) { break }
+        let k = key_of_commit(c)
+        if keys.find_index({ n => n == k }) is .None && gone.len() < MOST_ROWS { gone.push(c.clone()) }
+    }
+    if gone.len() == 0 { return }
+    let hashes: Vec<str> = []
+    for c in gone { hashes.push(c.hash.clone()) }
+    a.motion.gone = Wave { hashes, at: a.read_at }
+    a.motion.ghosts = gone
+}
+
+/// Finds the commits that weren't on any remote branch in `was` and are now.
+priv fn App.cool(mut a: App, was: hotfoot.repo.Snapshot) {
+    let hashes: Vec<str> = []
+    let i = was.commits.len()
+    while i > 0 {
+        i -= 1
+        if was.commits[i].pushed() || !was.commits[i].ahead { continue }
+        let hash = was.commits[i].hash.clone()
+        if a.repo.commits.find_index({ n => n.hash == hash && n.pushed() }) is .Some(_) { hashes.push(hash) }
+    }
+    if hashes.len() > 0 { a.motion.cooled = Wave { hashes, at: a.read_at, step: CLIMB_NS, spread: LONGEST_CLIMB_NS } }
+}
+
+/// Whether incoming commits are on their way.
+pub fn App.pulling(a: App) -> bool { a.repo.motion && a.busy == .Some(Task.Pull) && a.repo.incoming.len() > 0 }
+
+priv fn App.resigning(a: App) -> bool { a.busy == .Some(Task.Sign) }
+
+/// What is being done over the network, or nothing.
+pub fn App.online(a: App) -> str {
+    let .Some(task) = a.busy else { return "" }
+    match task {
+        .Push => "pushing",
+        .Pull => "pulling",
+        .Fetch => "fetching",
+        .Fork => "forking",
+        .WhoAmI => "asking GitHub",
+        .Stack => "running gh stack",
+        .Checkout => "checking out",
+        .Merge => "asking GitHub",
+        _ => "",
+    }
+}
+
+priv fn App.fades(a: App) -> bool {
+    a.repo.motion && a.fading.len() > 0 && a.mode is .Confirm { .. } && (a.motion.fade_at == 0 || a.motion.clock < a.motion.fade_at + FADE_NS)
+}
+
+priv fn App.animating(a: App) -> bool {
+    a.fades() || (a.repo.motion && a.online().len() > 0) || a.pulling() || a.resigning() || a.motion.cheer_at > 0
+        || a.motion.landed.hashes.len() > 0 || a.motion.dots_at > 0 || a.motion.alarm_at > 0 || a.motion.fresh.hashes.len() > 0 || a.motion.cooled.hashes.len() > 0 || a.motion.gone.hashes.len() > 0
+}
+
+/// Moves the animations to `now`, and answers whether they need another frame.
+pub fn App.tick(mut a: App, now: u64) -> bool needs { std.sys.Fs } {
+    a.watch_key(now)
+    if !a.animating() { return false }
+    let climbed = a.upstream_at()
+    a.motion.clock = now
+    a.rev += 1
+    if a.fades() && a.motion.fade_at == 0 { a.motion.fade_at = now }
+    if a.resigning() { a.count_signed(std.sys.Fs.read_text("${a.repo.git_dir}/rebase-merge/done") ?? "") }
+    if a.motion.fresh.over(now, SETTLE_NS) { a.motion.fresh = Wave {} }
+    if a.motion.cooled.over(now, COOL_NS) { a.motion.cooled = Wave {} }
+    if a.motion.cheer_at > 0 && now >= a.motion.cheer_at + CHEER_NS { a.motion.cheer_at = 0 }
+    if a.motion.landed.over(now, GLOW_NS) { a.motion.landed = Wave {} }
+    if a.motion.dots_at > 0 && a.dots_shown() == .None { a.motion.dots_at = 0 }
+    if a.motion.alarm_at > 0 && now >= a.motion.alarm_at + ALARM_NS { a.motion.alarm_at = 0 }
+    if a.upstream_at() != climbed { a.rearrange() }
+    if a.motion.gone.hashes.len() > 0 && a.motion.gone.over(now, SETTLE_NS) {
+        a.motion.gone = Wave {}
+        a.motion.ghosts.clear()
+        a.rearrange()
+    }
+    a.animating()
+}
+
+// Signing
+
+/// Takes the list of what a rebase has started, whose last pick is the one being signed.
+pub fn App.count_signed(mut a: App, done: str) {
+    let picks: u64 = 0
+    for line in done.split("\n") { if line.starts_with("pick ") { picks += 1 } }
+    let signed = std.u64.saturating_sub(picks, 1)
+    if signed > a.motion.signed { a.motion.signed = signed; a.motion.signed_at = a.motion.clock }
+}
+
+/// How the signature of commit `i` is shown.
+@derive(Copy)
+pub enum Badge { Plain, Signed, Flash, Waiting(u64), Later }
+
+pub fn App.badge_of(a: App, i: u64) -> Badge {
+    if !a.resigning() { return if a.motion.vouched.contains(a.repo.commits[i].hash) { .Signed } else { .Plain } }
+    let .Some(oldest) = oldest_unsigned(a.repo.commits) else { return .Plain }
+    if i > oldest { return .Plain }
+    let place = oldest - i
+    if place > a.motion.signed { return .Later }
+    if place == a.motion.signed { return .Waiting(if a.repo.motion { a.motion.clock / 90_000_000 } else { 0 }) }
+    if a.repo.motion && place + 1 == a.motion.signed && a.motion.clock < a.motion.signed_at + FLASH_NS { .Flash } else { .Signed }
+}
+
+/// Shows the commits that signing has just rewritten as signed until git has checked them.
+pub fn App.vouch(mut a: App, count: u64) {
+    a.motion.signed = 0
+    a.motion.vouched.clear()
+    for i in 0..std.num.min<u64>(count, a.repo.commits.len()) {
+        if a.repo.commits[i].signature == .Signed { a.motion.vouched.push(a.repo.commits[i].hash.clone()) }
+    }
+}
+
+// What the panes draw
+
+/// How far a commit has settled, in thousandths, or `None` once it has.
+pub fn App.settled(a: App, hash: str) -> Option<u64> { a.motion.fresh.part(hash, a.motion.clock, SETTLE_NS) }
+
+/// How much of a commit that is gone is left, in thousandths.
+pub fn App.left(a: App, hash: str) -> u64 { 1000 - (a.motion.gone.part(hash, a.motion.clock, SETTLE_NS) ?? 1000) }
+
+/// How far a pushed commit has cooled, in thousandths, or `None` once it has.
+pub fn App.cooling(a: App, hash: str) -> Option<u64> { a.motion.cooled.part(hash, a.motion.clock, COOL_NS) }
+
+/// How far the glow of a file that has just come into a list is gone, in thousandths.
+pub fn App.landing(a: App, f: hotfoot.repo.File) -> Option<u64> {
+    if a.motion.landed.hashes.len() == 0 { return .None }
+    a.motion.landed.part("${f.area}:${f.path}", a.motion.clock, GLOW_NS)
+}
+
+/// The commit that the name of the upstream branch is above, on its way up past those being pushed.
+pub fn App.upstream_at(a: App) -> Option<u64> {
+    let .Some(top) = a.pushed_from() else { return .None }
+    let w = a.motion.cooled
+    let n = w.hashes.len()
+    // What went to another remote branch leaves this name where it is.
+    if n == 0 || !a.repo.motion || top >= a.repo.commits.len() || a.repo.commits[top].hash != w.hashes[n - 1] { return .Some(top) }
+    let passed = std.num.min<u64>(std.u64.saturating_sub(a.motion.clock, w.at) / std.num.max<u64>(w.stagger(), 1), n)
+    .Some(top + n - passed)
+}
+
+/// How many checks have their dot, while those that came in last are still getting theirs.
+pub fn App.dots_shown(a: App) -> Option<u64> {
+    let .Some(p) = a.pull_request else { return .None }
+    if a.motion.dots_at == 0 { return .None }
+    let (passed, failed, _, _) = p.tally()
+    let shown = a.motion.dots_from + std.u64.saturating_sub(a.motion.clock, a.motion.dots_at) / DOT_NS
+    if shown >= passed + failed { .None } else { .Some(shown) }
+}
+
+/// How red the pull request is after a check has failed, in thousandths, up and down once.
+pub fn App.alarm(a: App) -> u64 {
+    if a.motion.alarm_at == 0 { return 0 }
+    let part = std.num.min<u64>(std.u64.saturating_sub(a.motion.clock, a.motion.alarm_at) * 2000 / ALARM_NS, 2000)
+    if part <= 1000 { part } else { 2000 - part }
+}
+
+/// Starts what shows that checks have ended since `old`.
+pub fn App.note_checks(mut a: App, old: PullRequest, p: PullRequest) {
+    if !a.repo.motion || old.number != p.number || old.head != p.head { return }
+    let (passed, failed, _, _) = p.tally()
+    let (had_passed, had_failed, _, _) = old.tally()
+    if passed + failed > had_passed + had_failed { a.motion.dots_from = had_passed + had_failed; a.motion.dots_at = a.pull_at; a.motion.clock = a.pull_at }
+    if failed > had_failed { a.motion.alarm_at = a.pull_at; a.motion.clock = a.pull_at }
+}
+
+/// Where the light is that runs over the pull request, in thousandths of the row, or `None`.
+pub fn App.cheer(a: App) -> Option<u64> {
+    if a.motion.cheer_at == 0 { return .None }
+    .Some(std.num.min<u64>(std.u64.saturating_sub(a.motion.clock, a.motion.cheer_at) * 1000 / CHEER_NS, 1000))
+}
+
+const NOISE: [str; 12] = ["\u{2591}", "\u{2592}", "\u{2593}", "#", "%", "/", "\\", "<", ">", "*", "=", "+"]
+
+priv fn noise(seed: u64) -> str { NOISE[(seed * 2_654_435_761 % 4_294_967_296 / 65_536) % NOISE.len()].clone() }
+
+/// The part of `text` that has settled, and the noise after it.
+pub fn settling(text: str, thousandths: u64, seed: u64) -> (str, str) {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    let solid = count * thousandths / 1000
+    let head = ""
+    let tail = ""
+    let i: u64 = 0
+    for c in text.chars() {
+        if i < solid { head = "$head${std.text.from_scalar(c)}" } else if i < solid + 7 { tail = "$tail${noise(seed + i * 31)}" } else { break }
+        i += 1
+    }
+    (head, tail)
+}
+
+/// `text` with about one letter in six replaced by noise.
+pub fn shimmer(text: str, seed: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in text.chars() {
+        let here = (seed + i) * 2_654_435_761 % 4_294_967_296 / 65_536
+        out = if c != ' ' && here % 6 == 0 { "$out${noise(seed + i * 31)}" } else { "$out${std.text.from_scalar(c)}" }
+        i += 1
+    }
+    out
+}

@@ -1,0 +1,208 @@
+/// Putting branches back where they were before the last thing that moved them. What can be undone is
+/// in a file of the worktree's git directory, so it outlasts hotfoot and is shared by every hotfoot
+/// on that worktree.
+namespace hotfoot.app
+
+const MOST_KEPT: u64 = 50
+
+/// What git calls the commit of a branch that doesn't exist.
+pub const NOWHERE: str = "0000000000000000000000000000000000000000"
+
+/// A branch that an action moved.
+@derive(std.Json)
+pub struct Move {
+    pub branch: str
+    pub from: str
+    pub to: str
+}
+
+@derive(std.Json)
+pub struct Past {
+    pub label: str
+    pub moves: Vec<Move> = []
+    /// What the action committed was staged before it, so it goes back to being staged.
+    pub soft: bool = false
+}
+
+/// What can be undone, newest last. A file that can't be read counts as empty.
+priv fn App.history(a: App) -> Vec<Past> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${a.repo.git_dir}/hotfoot-undo") ?? return []
+    (try std.json.decode<Vec<Past>>(text)).ok() ?? []
+}
+
+priv fn App.keep_history(mut a: App, past: Vec<Past>) needs { std.sys.Fs } {
+    if (try std.sys.write_text("${a.repo.git_dir}/hotfoot-undo", std.json.encode(past))) is .Err(e) { a.complain("This can't be undone later: ${e.kind}") }
+}
+
+/// Where every branch was when an action began.
+pub struct Before {
+    pub label: str
+    pub soft: bool
+    pub branches: Vec<(str, str)>
+    /// The action is an editor for a message, which can stay open or close without a change.
+    pub editing: bool = false
+    /// The ref of a branch that the action makes, or empty.
+    pub made: str = ""
+}
+
+priv fn branches(root: str) -> Vec<(str, str)> needs { std.sys.Process } {
+    let out: Vec<(str, str)> = []
+    for line in hotfoot.repo.stdout_of(root, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads"]).split("\n") {
+        let f = line.splitn(" ", 2)
+        if f.len() == 2 { out.push((f[1].clone(), f[0].clone())) }
+    }
+    out
+}
+
+/// Notes where the branches are if `steps` can move them.
+pub fn App.remember(mut a: App, steps: Vec<Step>, label: str) needs { std.sys.Process, std.sys.Fs } {
+    if a.repo.operation != .None { return }
+    a.conclude()
+    let moves = false
+    let soft = false
+    for s in steps {
+        if s.task is .Commit | .Amend | .Sign | .Pull | .Rebase | .Stack | .Split | .Uncommit | .Transfer { moves = true }
+        if s.task is .Commit | .Amend | .Split | .Uncommit { soft = true }
+    }
+    let made = ""
+    for s in steps {
+        let n = s.argv.len()
+        if s.task == .Transfer && n > 3 && s.argv[n - 1] == NOWHERE { made = s.argv[n - 3].clone() }
+    }
+    if moves { a.before = .Some(Before { label: label.clone(), soft, branches: branches(a.repo.root), made }) }
+}
+
+/// The branches that still have the same files and number of commits.
+priv fn App.only_reworded(a: App, before: Vec<(str, str)>) -> Vec<(str, str)> needs { std.sys.Process } {
+    let out: Vec<(str, str)> = []
+    for (branch, from) in before {
+        let trees = a.read(["rev-parse", "$from^{tree}", "$branch^{tree}"]).split("\n")
+        if trees.len() != 2 || trees[0] != trees[1] { continue }
+        if a.read(["rev-list", "--count", "$from"]) == a.read(["rev-list", "--count", "$branch"]) { out.push((branch.clone(), from.clone())) }
+    }
+    out
+}
+
+/// Keeps what an editor changed once the checked-out branch has moved.
+pub fn App.conclude_edit(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(was) = a.before else { return }
+    if !was.editing { return }
+    let here = "refs/heads/${a.repo.branch}"
+    let now = branches(a.repo.root)
+    for (branch, from) in was.branches {
+        if branch == here && now.find_index({ n => n.0 == branch && n.1 == from }) is .None { a.conclude(); return }
+    }
+}
+
+/// Keeps what the action that has ended moved, unless it is a rebase that still waits.
+pub fn App.conclude(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    a.undoable = false
+    if a.repo.operation != .None { return }
+    let .Some(was) = std.mem.replace(mut a.before, .None) else { return }
+    if was.editing { was.branches = a.only_reworded(was.branches) }
+    let past = Past { label: was.label.clone(), soft: was.soft }
+    let now = branches(a.repo.root)
+    for (branch, from) in was.branches {
+        for (other, to) in now {
+            if branch == other && from != to { past.moves.push(Move { branch: branch.clone(), from: from.clone(), to: to.clone() }) }
+        }
+    }
+    for (branch, to) in now { if branch == was.made { past.moves.push(Move { branch: branch.clone(), from: NOWHERE.clone(), to: to.clone() }) } }
+    if past.moves.len() == 0 { return }
+    let all = a.history()
+    all.push(past)
+    if all.len() > MOST_KEPT { all = all[all.len() - MOST_KEPT..].to_vec() }
+    a.keep_history(all)
+    a.undoable = true
+}
+
+pub fn App.ask_undo(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    if a.repo.operation != .None { a.complain("Press m to abort the ${a.repo.operation}"); return }
+    if a.busy is .Some(t) { a.complain("Wait for the ${t.name()} to finish"); return }
+    a.conclude_edit()
+    let all = a.history()
+    let .Ok(last) = try all.pop() else { a.say("There is nothing to undo"); return }
+    if last.moves.len() == 0 { a.say("There is nothing to undo"); return }
+    let now = branches(a.repo.root)
+    for m in last.moves {
+        let there = false
+        for (branch, at) in now { if branch == m.branch && at == m.to { there = true } }
+        if !there { a.complain("${short_name(m.branch)} has changed since \"${last.label}\", so it can't be undone"); return }
+    }
+    let first = last.moves[0].clone()
+    let more = if last.moves.len() > 1 { ", and ${last.moves.len() - 1} more with it" } else { "" }
+    let back = if first.from == NOWHERE { "is deleted" } else {
+        "goes back to ${hotfoot.repo.stdout_of(a.repo.root, ["show", "-s", "--format=%h %s", "${first.from}"]).trim()}"
+    }
+    let returning = ""
+    for m in last.moves {
+        if m.branch != "refs/heads/${a.repo.branch}" || m.from == NOWHERE { continue }
+        let (gone, subjects) = a.difference(m.from, m.to)
+        a.foresee(gone)
+        if subjects.len() > 0 { returning = if subjects.len() == 1 { " ${named(subjects[0])} comes back." } else { " ${subjects.len()} commits come back." } }
+    }
+    a.mode = .Confirm { question: .Undo(last.clone()), text: "Undo: ${last.label}? ${short_name(first.branch)} $back$more.$returning" }
+}
+
+priv fn short_name(branch: str) -> str { branch.strip_prefix("refs/heads/") ?? branch.clone() }
+
+/// Undoes `last`, which was the newest when the question was asked.
+pub fn App.undo(mut a: App, last: Past) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let all = a.history()
+    let newest = try all.pop()
+    if !(newest is .Ok(p) && std.json.encode(p) == std.json.encode(last)) { a.complain("Something else was done meanwhile, so nothing was undone"); return }
+    let now = branches(a.repo.root)
+    for m in last.moves {
+        let matches = false
+        for (branch, at) in now { if branch == m.branch && at == m.to { matches = true } }
+        if !matches { a.complain("${short_name(m.branch)} has changed since \"${last.label}\", so it can't be undone"); return }
+    }
+    a.before = .None
+    let applied: Vec<(Move, str, str)> = []
+    for m in last.moves {
+        let place = hotfoot.repo.stdout_of(a.repo.root, ["for-each-ref", "--format=%(worktreepath)", "${m.branch}"]).trim().clone()
+        let how = ""
+        let done = if m.from == NOWHERE {
+            if place.len() > 0 {
+                a.complain("${short_name(m.branch)} is checked out in $place")
+                false
+            } else {
+                a.git(["update-ref", "-d", "${m.branch}", "${m.to}"])
+            }
+        } else if place.len() == 0 {
+            a.git(["update-ref", "-m", "hotfoot: undo", "${m.branch}", "${m.from}", "${m.to}"])
+        } else {
+            let same = tree(place, m.from) == tree(place, m.to)
+            how = if same || (last.soft && place == a.repo.root) { "--soft" } else { "--keep" }
+            let why = hotfoot.repo.attempt(place, ["reset", how.clone(), "${m.from}"])
+            if why is .Some(text) { a.complain("${short_name(m.branch)}: ${text.split("\n")[0]}") }
+            why is .None
+        }
+        if !done {
+            let why = a.message.clone()
+            let k = applied.len()
+            while k > 0 {
+                k -= 1
+                let (prev, prev_place, prev_how) = applied[k].clone()
+                if prev.from == NOWHERE {
+                    let _ = hotfoot.repo.attempt(a.repo.root, ["update-ref", "${prev.branch}", "${prev.to}", NOWHERE.clone()])
+                } else if prev_place.len() == 0 {
+                    let _ = hotfoot.repo.attempt(a.repo.root, ["update-ref", "-m", "hotfoot: rollback undo", "${prev.branch}", "${prev.to}", "${prev.from}"])
+                } else {
+                    let _ = hotfoot.repo.attempt(prev_place, ["reset", prev_how, "${prev.to}"])
+                }
+            }
+            a.refresh()
+            a.complain(why)
+            return
+        }
+        applied.push((m.clone(), place, how))
+    }
+    a.keep_history(all)
+    a.refresh()
+    a.say("Undone: ${last.label}")
+}
+
+priv fn tree(root: str, commit: str) -> str needs { std.sys.Process } {
+    hotfoot.repo.stdout_of(root, ["rev-parse", "$commit^{tree}"])
+}

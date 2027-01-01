@@ -1,0 +1,101 @@
+/// Pushing to a fork of one's own, when asked to or when GitHub refuses a push.
+namespace hotfoot.app
+
+/// The repository in a GitHub address, such as `owner/repo`.
+pub fn repo_of(url: str) -> str {
+    let owner = owner_of(url)
+    let path = url.strip_suffix("/") ?? url.clone()
+    let slash = path.rfind("/") ?? return ""
+    let name = path[slash + 1..].clone()
+    if owner.len() == 0 { "" } else { "$owner/${name.strip_suffix(".git") ?? name}" }
+}
+
+/// Whether a push failed because this account may not write to the repository.
+pub fn refused(stderr: str) -> bool {
+    (stderr.contains("Permission to ") && stderr.contains(" denied to ")) || stderr.contains("Write access to repository not granted")
+        || stderr.contains("The requested URL returned error: 403")
+}
+
+pub fn App.ask_fork(mut a: App) -> Effect needs { std.sys.Process } {
+    if !a.on_branch() { return .None }
+    if a.busy is .Some(t) { a.complain("Wait for the ${t.name()} to finish"); return .None }
+    // The repository to fork is the one with the main branch.
+    a.who_am_i(if a.repo.trunk.len() > 0 { a.repo.trunk.split("/")[0].clone() } else { a.push_remote() }, a.repo.branch)
+}
+
+/// Offers a fork after a refused push of this branch. Answers nothing for any other failure.
+pub fn App.after_refusal(mut a: App, stderr: str) -> Effect {
+    let argv = a.running.clone()
+    if argv.len() < 4 || !refused(stderr) { return .None }
+    let to = argv[argv.len() - 1].strip_prefix("HEAD:refs/heads/") ?? return .None
+    a.who_am_i(argv[argv.len() - 2], to)
+}
+
+/// Asks GitHub whose account this is. The answer leads to the menu.
+priv fn App.who_am_i(mut a: App, remote: str, branch: str) -> Effect {
+    a.forking = Forking { from: remote.clone(), branch: branch.clone() }
+    a.busy = .Some(.WhoAmI)
+    a.rev += 1
+    .Run { task: .WhoAmI, argv: ["gh", "api", "user", "--jq", ".login"] }
+}
+
+/// A branch on its way to a fork.
+pub struct Forking {
+    /// The remote that the branch would go to otherwise.
+    pub from: str = ""
+    pub branch: str = ""
+    pub login: str = ""
+    /// The remote that is the fork already, or empty.
+    pub mine: str = ""
+    pub name: str = ""
+}
+
+pub fn App.heard_login(mut a: App, ok: bool, stdout: str, stderr: str) needs { std.sys.Process } {
+    a.busy = .None
+    a.rev += 1
+    let login = stdout.trim().clone()
+    if !ok || login.len() == 0 { a.complain("Could not ask GitHub who you are: ${stderr.trim().split("\n")[0]}"); return }
+    let f = a.forking.clone()
+    f.login = login.clone()
+    let remotes = a.read(["remote"]).split("\n")
+    let address = if f.from.contains("/") || f.from.contains(":") { f.from.clone() } else { a.read(["remote", "get-url", "${f.from}"]) }
+    f.name = repo_of(address)
+    for r in remotes {
+        if r.len() > 0 && std.text.lower(owner_of(a.read(["remote", "get-url", "$r"]))) == std.text.lower(login) { f.mine = r.clone(); break }
+    }
+    if f.name.len() == 0 { a.complain("${f.from} is not a repository on GitHub"); return }
+    if f.mine == f.from && f.mine.len() > 0 { a.complain("${f.from} is your own repository already"); return }
+
+    // The usual names, unless they are taken.
+    let free = f.from == "origin" && remotes.find_index({ r => r == "upstream" }) is .None
+    let choices: Vec<hotfoot.pick.Choice> = []
+    if free { choices.push(choice('o', if f.mine.len() > 0 { "push to your fork, renamed from ${f.mine} to origin; ${f.name} becomes upstream" } else { "fork it as origin; ${f.name} becomes upstream" })) }
+    if f.mine.len() > 0 { choices.push(choice('f', "push to your fork, ${f.mine}")) }
+    else if remotes.find_index({ r => r == login }) is .None { choices.push(choice('f', "fork it as a remote named $login")) }
+    choices.push(choice('t', "push somewhere else\u{2026}"))
+    a.forking = f.clone()
+    a.mode = .Menu { title: "Push ${f.branch} to a fork of ${f.name}? One that you have already is used", choices, menu: .Fork }
+}
+
+pub fn App.fork_action(mut a: App, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let f = a.forking.clone()
+    if key == 't' { a.ask_target(); return .None }
+    let to = if key == 'o' { "origin" } else if f.mine.len() > 0 { f.mine.clone() } else { f.login.clone() }
+    let steps: Vec<Step> = []
+    if f.mine.len() == 0 {
+        let argv: Vec<str> = ["gh", "repo", "fork", "--remote"]
+        // Without a name, gh renames origin to upstream and calls the fork origin.
+        if key != 'o' { argv.push("--remote-name"); argv.push(to.clone()) }
+        steps.push(act(.Fork, argv))
+        // GitHub makes a fork in the background.
+        steps.push(act(.Fork, ["/bin/sh", "-c", "for i in 1 2 3 4 5 6 7 8 9 10; do git ls-remote \"$$1\" HEAD >/dev/null 2>&1 && exit; sleep 2; done; git ls-remote \"$$1\" HEAD", "wait", to.clone()]))
+    } else if key == 'o' {
+        steps.push(act(.Fork, ["git", "remote", "rename", "origin", "upstream"]))
+        steps.push(act(.Fork, ["git", "remote", "rename", f.mine.clone(), "origin"]))
+    }
+    steps.push(act(.Push, ["git", "push", "--set-upstream", to.clone(), "HEAD:refs/heads/${f.branch}"]))
+    let done = "Pushed to your fork, $to/${f.branch}"
+    if key != 'o' { return a.begin(steps, done) }
+    a.ask("Rename origin to upstream, so that origin is your fork? This is for every worktree of this repository", steps, done)
+    .None
+}

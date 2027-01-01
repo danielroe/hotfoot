@@ -1,0 +1,161 @@
+/// Conflicts in the diff pane, and choosing between their sides.
+namespace hotfoot.clash_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn press(mut a: hotfoot.app.App, pane: hotfoot.app.Pane, keys: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    for i in 0..keys.len() {
+        let e = a.key(pane, if keys.byte(i) == '\n' { terminal.KEY_ENTER } else { keys.byte(i).to_u32() }, 0)
+        hotfoot.history_tests.drive(mut a, move e)?
+    }
+}
+
+const TWO: str = "top\n<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> abc123 (feat: x)\nmid\n<<<<<<< HEAD\n||||||| base\nold\n=======\nnew\n>>>>>>> abc123 (feat: x)\nend\n"
+
+priv fn side(clash: u64, second: bool) -> hotfoot.diff.Side { hotfoot.diff.Side { clash, second } }
+
+test "sides are taken alone, together or not at all, and the ancestor never is" {
+    assert hotfoot.diff.settle(TWO, [side(0, false)]).starts_with("top\nmine\nmid\n<<<<<<< HEAD\n")
+    assert hotfoot.diff.settle(TWO, [side(0, true), side(1, false)]) == "top\ntheirs\nmid\nend\n"
+    assert hotfoot.diff.settle(TWO, [side(0, true), side(0, false), side(1, true)]) == "top\nmine\ntheirs\nmid\nnew\nend\n"
+    assert hotfoot.diff.settle(TWO, []) == TWO
+    assert hotfoot.diff.settle("a\r\n<<<<<<< HEAD\r\nb\r\n=======\r\n>>>>>>> c\r\nd", [side(0, false)]) == "a\r\nb\r\nd"
+}
+
+test "markers that don't match up are no conflicts, nor is a line of equals signs" {
+    for text in ["<<<<<<< a\nb\n=======\nc\n", "<<<<<<< a\n>>>>>>> b\n", "title\n=======\ntext\n", "<<<<<<<<< a\n"] {
+        assert hotfoot.diff.clashes(text.split("\n")).len() == 0
+    }
+}
+
+test "each side is a block with its name, and the lines have their numbers in the file" {
+    let d = hotfoot.diff.lay_out(TWO, "x.ts", [("main", "yours"), ("main", "yours")])
+    let first = d.near(0)
+    assert d.rows[first].kind == .Side && d.rows[first].text == "main"
+    assert d.block(first) == .Some((first, first + 1)) && d.rows[first + 1].new == 3
+    assert d.next_block(first, true) == .Some(first + 2) && d.rows[first + 2].text == "yours"
+    assert d.rows.find_index({ r => r.text == "old" || r.text.starts_with("<<<") || r.text.starts_with("===") }) is .None
+    let heads: Vec<str> = []
+    for r in d.rows { if r.kind == .Hunk { heads.push(r.text.clone()) } }
+    assert heads == ["Conflict 1 of 2", "Conflict 2 of 2"]
+    let mid: u64 = 0
+    for r in d.rows { if r.text == "mid" { mid += 1 } }
+    assert mid == 1
+}
+
+test "the commits of a rebase are counted without what else is in its lists" {
+    assert hotfoot.repo.rebase_progress("pick a # one\nupdate-ref refs/heads/x\nfixup b # two\n", "\n# comment\npick c # three\nexec true\nreword d # four\n") == (2, 4)
+    assert hotfoot.repo.rebase_progress("", "") == (0, 0)
+}
+
+/// `feat` in a rebase on `origin/main` that has stopped at its second commit of three.
+priv fn stopped(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    hotfoot.history_tests.commit("$root/work", "a.txt", "one\nmine\nthree\n", "change two")?
+    hotfoot.history_tests.commit("$root/work", "z.txt", "z\n", "last")?
+    hotfoot.history_tests.elsewhere(root, "main", "a.txt", "one\ntheirs\nthree\n")?
+    a.refresh()
+    press(mut a, .Changes, "uy")?
+    a.catch_up()
+    a
+}
+
+test "a stopped rebase counts its commits, names both sides, and space takes, stages and goes on" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = stopped(t.path())?
+        assert a.repo.at == 2 && a.repo.of == 3
+        let names: Vec<str> = []
+        for r in a.diff.rows { if r.kind == .Side { names.push(r.text.clone()) } }
+        assert names == ["origin/main", "yours: change two"]
+        let g = terminal.new_grid(70, 20)
+        hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+        let top = ""
+        for x in 0..70u64 { top.push(terminal.cell_text(g, x, 0)) }
+        assert top.contains("rebasing 2 of 3") && !top.contains("not pushed")
+
+        press(mut a, .Diff, "n ")?
+        assert a.message == "Took \"yours: change two\". That was the last in a.txt: space stages it"
+        assert std.sys.Fs.read_text("$work/a.txt")? == "one\nmine\nthree\n"
+        assert a.clash_text == "" && a.clashing() == 1
+        press(mut a, .Diff, " ")?
+        assert a.clashing() == 0 && hotfoot.view.hints(a, .Changes).starts_with("m continue")
+        press(mut a, .Changes, "m\n")?
+        assert a.repo.operation == .None && hotfoot.history_tests.subjects(work, "HEAD") == "last,change two,feat one,from elsewhere,first"
+    }
+}
+
+test "x marks both sides, d brings the conflict back, and a file that changed meanwhile is left alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = stopped(t.path())?
+        press(mut a, .Diff, "xx ")?
+        assert std.sys.Fs.read_text("$work/a.txt")? == "one\ntheirs\nmine\nthree\n"
+        press(mut a, .Changes, "dy")?
+        assert !a.failed && a.clash_text.len() > 0
+        let names: Vec<str> = []
+        for r in a.diff.rows { if r.kind == .Side { names.push(r.text.clone()) } }
+        assert names == ["origin/main", "yours: change two"]
+        std.sys.write_text("$work/a.txt", "${a.clash_text}more\n")?
+        press(mut a, .Diff, " ")?
+        assert a.failed && std.sys.Fs.read_text("$work/a.txt")?.ends_with("more\n") && a.clash_text.ends_with("more\n")
+    }
+}
+
+test "a side that changes nothing says so, and staging it goes on to the next conflict" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("$work/a.txt", "mine\n")?
+        hotfoot.history_tests.commit(work, "b.txt", "mine\n", "both")?
+        let _ = git(work, ["switch", "--quiet", "-c", "side", "origin/main"])
+        std.sys.write_text("$work/a.txt", "theirs\n")?
+        hotfoot.history_tests.commit(work, "b.txt", "theirs\n", "side")?
+        let _ = git(work, ["rebase", "--quiet", "feat"])
+        a.refresh()
+        assert a.clashing() == 2
+        a.select(0)
+        press(mut a, .Diff, "g")?
+        a.diff_cursor = a.diff.near(0)
+        press(mut a, .Diff, " ")?
+        assert a.diff.rows[0].text.starts_with("Resolved.")
+        press(mut a, .Diff, " ")?
+        assert a.clashing() == 1 && a.selected() is .Some(.File(i)) && a.repo.files[i].path == "b.txt"
+    }
+}
+
+test "a line of a conflict can be edited where it is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = stopped(t.path())?
+        a.diff_cursor = a.diff.rows.find_index({ r => r.text == "mine" }) ?? 0
+        press(mut a, .Diff, "i!\n")?
+        assert !a.failed && a.clash_text.contains("\nmine!\n") && a.diff.rows.find_index({ r => r.text == "mine!" && r.kind == .Theirs }) is .Some(_)
+    }
+}
+
+test "in a merge the first side is yours" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.commit(work, "a.txt", "one\nmine\nthree\n", "change two")?
+        hotfoot.history_tests.elsewhere(t.path(), "main", "a.txt", "one\ntheirs\nthree\n")?
+        let _ = git(work, ["fetch", "--quiet"])
+        let _ = git(work, ["merge", "--quiet", "origin/main"])
+        a.refresh()
+        a.cursor = a.entries.find_index({ e => e is .File(_) }) ?? 9
+        a.show_again()
+        let names: Vec<str> = []
+        for r in a.diff.rows { if r.kind == .Side { names.push(r.text.clone()) } }
+        assert names == ["yours: feat", "origin/main"]
+    }
+}

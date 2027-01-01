@@ -1,0 +1,718 @@
+/// Pulls, pushes and rebases real repositories whose remote is a directory beside them.
+namespace hotfoot.history_tests
+
+pub fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    hotfoot.repo.stdout_of(dir, args).trim_end().clone()
+}
+
+/// Settings that keep the machine's own signing, hooks and identity out of the tests.
+pub fn settle(dir: str) needs { std.sys.Process, std.sys.Fs } {
+    let path = "$dir/.git/config"
+    let existing: Option<str> = try std.sys.Fs.read_text(path)
+    if existing is .Some(text) {
+        let block = "\n[user]\n\tname = T\n\temail = t@t.dev\n[commit]\n\tgpgsign = false\n[gpg]\n\tformat = openpgp\n[core]\n\thooksPath = /dev/null\n\teditor =\n[rebase]\n\tupdateRefs = false\n[hotfoot]\n\tmotion = true\n\ticons = true\n\ttheme = dark\n"
+        if (try std.sys.write_text(path, "$text$block")) is .Ok(_) { return }
+    }
+    for (key, value) in [
+        ("user.name", "T"), ("user.email", "t@t.dev"),
+        ("commit.gpgsign", "false"), ("gpg.format", "openpgp"),
+        ("core.hooksPath", "/dev/null"), ("core.editor", ""),
+        ("rebase.updateRefs", "false"), ("hotfoot.motion", "true"), ("hotfoot.icons", "true"), ("hotfoot.theme", "dark"),
+    ] {
+        let _ = git(dir, ["config", "$key", "$value"])
+    }
+}
+
+pub fn commit(dir: str, file: str, text: str, message: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/$file", text)?
+    let _ = git(dir, ["add", "--all"])
+    let _ = git(dir, ["commit", "--quiet", "-m", "$message"])
+}
+
+/// `ROOT/work` on the branch `feat`, one commit ahead of the `main` in `ROOT/remote`.
+pub fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let work = "$root/work"
+    let _ = git(root, ["init", "--quiet", "--bare", "-b", "main", "remote"])
+    let _ = git(root, ["init", "--quiet", "-b", "main", "work"])
+    settle(work)
+    commit(work, "a.txt", "one\ntwo\nthree\n", "first")?
+    let _ = git("$root/remote", ["fetch", "--quiet", "$work", "main:main"])
+    let _ = git(work, ["remote", "add", "origin", "$root/remote"])
+    let _ = git(work, ["fetch", "--quiet", "origin"])
+    let _ = git(work, ["switch", "--quiet", "--no-track", "-c", "feat"])
+    commit(work, "f1.txt", "1\n", "feat one")?
+    let a = hotfoot.app.App.new(work)
+    a.refresh()
+    a
+}
+
+/// Someone else adds a commit to `branch` on the remote.
+pub fn elsewhere(root: str, branch: str, file: str, text: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = git(root, ["clone", "--quiet", "--branch", "$branch", "$root/remote", "other"])
+    settle("$root/other")
+    commit("$root/other", file, text, "from elsewhere")?
+    let _ = git("$root/remote", ["fetch", "--quiet", "$root/other", "$branch:$branch"])
+    std.sys.Fs.remove_tree("$root/other")?
+}
+
+/// Drives one background `.Poll` (and any follow-up `.Show`) to completion.
+pub fn poll_once(mut a: hotfoot.app.App) needs { std.sys.Host } fails { std.sys.IoError } {
+    a.poll_due = true
+    if a.wants(.Poll) is .Run { task, argv } {
+        let out = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, argv))?
+        let _ = a.finished(task, out.status is .Code { code } && code == 0, out.stdout, out.stderr)
+    }
+    if a.wants(.Show) is .Run { task, argv } {
+        let out = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, argv))?
+        let _ = a.finished(task, out.status is .Code { code } && code == 0, out.stdout, out.stderr)
+    }
+}
+
+/// Runs what `first` asks for and everything after it.
+pub fn drive(mut a: hotfoot.app.App, move first: hotfoot.app.Effect) needs { std.sys.Host } fails { std.sys.IoError } {
+    let effect = first
+    while effect is .Run { task, argv } {
+        // GitHub isn't part of these tests.
+        if argv[0] == "gh" { effect = a.finished(task, false, "", "no pull requests found"); continue }
+        let words = with_editor(a, argv)?
+        let out = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, words))?
+        effect = a.finished(task, out.status is .Code { code } && code == 0, out.stdout, out.stderr)
+    }
+}
+
+/// Stands in for the `hotfoot` binary as sequence editor, which a test run doesn't have: takes the
+/// todo list from git, edits it here, and gives it back.
+priv fn with_editor(a: hotfoot.app.App, argv: Vec<str>) -> Vec<str> needs { std.sys.Host } fails { std.sys.IoError } {
+    let words = argv.clone()
+    let .Some(i) = words.find_index({ w => w.starts_with("sequence.editor=") && w.contains(" edit-todo ") }) else { return words }
+    let asked = words[i].split(" edit-todo ")[1].splitn(" ", 3)
+    let dir = a.repo.git_dir.clone()
+    words[i] = "sequence.editor=sh -c 'cp \"$1\" \"$dir/todo\"; exit 1' -"
+    let _ = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, words))?
+    let todo = std.sys.Fs.read_text("$dir/todo") ?? ""
+    let change = hotfoot.todo.named(asked[0]) ?? hotfoot.todo.Change.Drop
+    let detail = asked[2].replace("'\\''", "\0").replace("'", "").replace("\0", "'")
+    std.sys.write_text("$dir/edited", hotfoot.todo.edit(todo, change, asked[1], detail) ?? "")?
+    words[i] = "sequence.editor=cp '$dir/edited'"
+    words
+}
+
+pub fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    for i in 0..keys.len() {
+        let e = a.key(.Changes, if keys.byte(i) == '\n' { terminal.KEY_ENTER } else { keys.byte(i).to_u32() }, 0)
+        drive(mut a, move e)?
+    }
+}
+
+pub fn select(mut a: hotfoot.app.App, subject: str) {
+    a.cursor = a.entries.find_index({ e => e is .Commit(i) && a.repo.commits[i].subject == subject }) ?? 999
+}
+
+pub fn question(a: hotfoot.app.App) -> str { if a.mode is .Confirm { text, .. } { text.clone() } else { "" } }
+
+pub fn subjects(dir: str, range: str) -> str needs { std.sys.Process } {
+    git(dir, ["log", "--format=%s", "$range"]).replace("\n", ",")
+}
+
+test "P pushes a new branch under its own name and follows it, then pushes what is new" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "P")?
+        assert a.repo.upstream == ""
+        press(mut a, "\n")?
+        assert a.repo.upstream == "origin/feat"
+        commit("${t.path()}/work", "f2.txt", "2\n", "feat two")?
+        a.refresh()
+        press(mut a, "P")?
+        assert subjects("${t.path()}/remote", "main..feat") == "feat two,feat one"
+    }
+}
+
+test "P never pushes a branch to the main it was cut from" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = git("${t.path()}/work", ["branch", "--quiet", "--set-upstream-to=origin/main"])
+        a.refresh()
+        press(mut a, "P\n")?
+        assert subjects("${t.path()}/remote", "main") == "first"
+        assert subjects("${t.path()}/remote", "feat") == "feat one,first"
+    }
+}
+
+test "a branch whose remote branch is gone counts as not pushed, and P pushes it again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "P\n")?
+        let _ = git("${t.path()}/remote", ["branch", "-D", "feat"])
+        press(mut a, "R")?
+        assert a.repo.upstream == "" && a.repo.commits[0].unpushed
+        press(mut a, "P")?
+        assert subjects("${t.path()}/remote", "main..feat") == "feat one"
+        assert a.repo.upstream == "origin/feat"
+    }
+}
+
+test "after a rewrite P asks, and says when only older versions are replaced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "P\n")?
+        let _ = git("${t.path()}/work", ["commit", "--quiet", "--amend", "-m", "feat one, better"])
+        a.refresh()
+        press(mut a, "P")?
+        assert question(a) == "Replace 1 commit on origin/feat with 1 commit from here?"
+        press(mut a, "y")?
+        assert subjects("${t.path()}/remote", "main..feat") == "feat one, better"
+    }
+}
+
+test "P warns about commits it would lose, and a push made after the question survives" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "P\n")?
+        elsewhere(t.path(), "feat", "theirs.txt", "x\n")?
+        let _ = git("${t.path()}/work", ["commit", "--quiet", "--amend", "-m", "mine"])
+        press(mut a, "R")?
+        press(mut a, "P")?
+        assert question(a).starts_with("OVERWRITE origin/feat? 1 commit")
+        elsewhere(t.path(), "feat", "later.txt", "x\n")?
+        press(mut a, "y")?
+        assert a.failed
+        assert subjects("${t.path()}/remote", "main..feat") == "from elsewhere,from elsewhere,feat one"
+    }
+}
+
+test "p puts local commits on top of what others pushed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "P\n")?
+        elsewhere(t.path(), "feat", "theirs.txt", "x\n")?
+        commit("${t.path()}/work", "f2.txt", "2\n", "feat two")?
+        a.refresh()
+        press(mut a, "p")?
+        assert subjects("${t.path()}/work", "origin/main..HEAD") == "feat two,from elsewhere,feat one"
+    }
+}
+
+test "u fetches main and rebases onto it, with uncommitted work kept" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        elsewhere(t.path(), "main", "m.txt", "m\n")?
+        std.sys.write_text("${t.path()}/work/a.txt", "one\nmine\nthree\n")?
+        press(mut a, "uy")?
+        assert subjects("${t.path()}/work", "HEAD") == "feat one,from elsewhere,first"
+        assert a.repo.behind_base == 0
+        assert std.sys.Fs.read_text("${t.path()}/work/a.txt")? == "one\nmine\nthree\n"
+    }
+}
+
+test "a rebase that conflicts waits for a fix, refuses markers, and goes on or back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        commit(work, "a.txt", "one\nmine\nthree\n", "change two")?
+        let before = git(work, ["rev-parse", "HEAD"])
+        elsewhere(t.path(), "main", "a.txt", "one\ntheirs\nthree\n")?
+        a.refresh()
+
+        press(mut a, "uy")?
+        assert a.repo.operation == .Rebase && a.failed
+        assert a.repo.branch == "feat"
+        assert a.repo.files[0].area == .Conflicted
+        press(mut a, "ma")?
+        assert a.repo.operation == .None && git(work, ["rev-parse", "HEAD"]) == before
+
+        select(mut a, "feat one")
+        press(mut a, "uy")?
+        assert a.selected() is .Some(.File(i)) && a.repo.files[i].path == "a.txt"
+        press(mut a, " ")?
+        assert a.failed && a.repo.files[0].area == .Conflicted
+        press(mut a, "mc")?
+        assert a.repo.operation == .Rebase
+        std.sys.write_text("$work/a.txt", "one\nboth\nthree\n")?
+        press(mut a, " mc")?
+        assert a.repo.operation == .None
+        assert subjects(work, "HEAD") == "change two,feat one,from elsewhere,first"
+        assert std.sys.Fs.read_text("$work/a.txt")? == "one\nboth\nthree\n"
+    }
+}
+
+test "t pushes one commit alone to a new branch and touches nothing here" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        std.sys.write_text("$work/f2.txt", "2\n")?
+        let _ = git(work, ["add", "--all"])
+        let _ = git(work, ["commit", "--quiet", "--author=Someone Else <s@e.dev>", "-m", "feat two\n\nWith a body."])
+        std.sys.write_text("$work/a.txt", "in progress\n")?
+        let head = git(work, ["rev-parse", "HEAD"])
+        a.refresh()
+        select(mut a, "feat two")
+        press(mut a, "tofix/alone\n")?
+        assert question(a).contains("to origin/fix/alone (new, from origin/main)")
+        press(mut a, "y")?
+        assert subjects("${t.path()}/remote", "main..fix/alone") == "feat two"
+        assert git("${t.path()}/remote", ["log", "-1", "--format=%an %b", "fix/alone"]) == "Someone Else With a body."
+        assert git("${t.path()}/remote", ["ls-tree", "--name-only", "fix/alone"]) == "a.txt\nf2.txt"
+        assert git(work, ["rev-parse", "HEAD"]) == head
+        assert git(work, ["status", "--short"]) == " M a.txt"
+    }
+}
+
+test "t puts a commit on top of a branch that exists, and says when it can't" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        elsewhere(t.path(), "main", "a.txt", "one\ntheirs\nthree\n")?
+        press(mut a, "R")?
+        select(mut a, "feat one")
+        press(mut a, "toorigin/main\ny")?
+        assert subjects("${t.path()}/remote", "main") == "feat one,from elsewhere,first"
+
+        commit("${t.path()}/work", "a.txt", "one\nmine\nthree\n", "clash")?
+        a.refresh()
+        select(mut a, "clash")
+        press(mut a, "toorigin/main\n")?
+        assert a.failed && a.message.contains("a.txt")
+    }
+}
+
+test "t pushes a commit with everything under it, or the branch under another name" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        commit("${t.path()}/work", "f2.txt", "2\n", "feat two")?
+        commit("${t.path()}/work", "f3.txt", "3\n", "feat three")?
+        a.refresh()
+        select(mut a, "feat two")
+        press(mut a, "tupart\ny")?
+        assert subjects("${t.path()}/remote", "main..part") == "feat two,feat one"
+        std.sys.write_text("${t.path()}/work/new.txt", "x\n")?
+        a.refresh()
+        a.cursor = 0
+        press(mut a, "tother-name\ny")?
+        assert subjects("${t.path()}/remote", "main..other-name") == "feat three,feat two,feat one"
+        assert a.repo.upstream == "origin/other-name"
+    }
+}
+
+test "w rewords, folds, moves and drops, and a branch under it follows" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["commit", "--quiet", "--amend", "-m", "feat one\n\nThe reason."])
+        let _ = git(work, ["branch", "lower"])
+        for n in ["two", "three", "four"] { commit(work, "$n.txt", "$n\n", "feat $n")? }
+        a.refresh()
+
+        select(mut a, "feat one")
+        press(mut a, "wr!\n")?
+        assert git(work, ["log", "-1", "--format=%B", "lower"]) == "feat one!\n\nThe reason."
+        assert subjects(work, "origin/main..HEAD") == "feat four,feat three,feat two,feat one!"
+
+        select(mut a, "feat two")
+        press(mut a, "wk\n")?
+        assert subjects(work, "origin/main..HEAD") == "feat four,feat two,feat three,feat one!"
+        assert a.selected() is .Some(.Commit(i)) && a.repo.commits[i].subject == "feat two"
+
+        press(mut a, "wf")?
+        assert subjects(work, "origin/main..HEAD") == "feat four,feat three,feat one!"
+        assert git(work, ["show", "--format=", "--name-only", "HEAD~1"]) == "three.txt\ntwo.txt"
+
+        select(mut a, "feat four")
+        press(mut a, "dy")?
+        assert subjects(work, "origin/main..HEAD") == "feat three,feat one!"
+    }
+}
+
+test "w works whatever git's own rebase settings are, and folds nothing it wasn't asked to" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["config", "rebase.abbreviateCommands", "true"])
+        let _ = git(work, ["config", "rebase.autosquash", "true"])
+        commit(work, "f2.txt", "2\n", "feat two")?
+        commit(work, "f3.txt", "3\n", "fixup! feat two")?
+        a.refresh()
+        select(mut a, "feat one")
+        press(mut a, "wr!\n")?
+        assert subjects(work, "origin/main..HEAD") == "fixup! feat two,feat two,feat one!"
+    }
+}
+
+test "a pull request's base is forgotten when the branch changes outside hotfoot" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        press(mut a, "P\n")?
+        let _ = git(work, ["switch", "--quiet", "--no-track", "-c", "top"])
+        commit(work, "top.txt", "t\n", "on top")?
+        a.refresh()
+        let _ = a.finished(.PullRequest, true, "{\"number\":12,\"state\":\"OPEN\",\"isDraft\":false,\"baseRefName\":\"feat\"}", "")
+        assert a.repo.base == "origin/feat"
+        let _ = git(work, ["switch", "--quiet", "feat"])
+        a.refresh()
+        assert a.repo.base == "origin/main" && a.repo.commits[0].ahead
+        assert a.pull_request is .None
+    }
+}
+
+test "t makes a branch follow where it went, but never main" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        std.sys.write_text("$work/new.txt", "x\n")?
+        a.refresh()
+        press(mut a, "gtorigin/main\ny")?
+        assert a.repo.upstream == ""
+        let _ = git(work, ["branch", "--quiet", "--set-upstream-to=origin/main"])
+        a.refresh()
+        press(mut a, "gtother-name\ny")?
+        assert a.repo.upstream == "origin/other-name"
+    }
+}
+
+test "w leaves the commits of main alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        select(mut a, "first")
+        press(mut a, "w")?
+        assert a.failed && a.mode is .Browse
+        select(mut a, "feat one")
+        press(mut a, "wf")?
+        assert a.failed && subjects("${t.path()}/work", "HEAD") == "feat one,first"
+    }
+}
+
+test "w adds what is staged to an older commit and keeps the rest" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        commit(work, "f2.txt", "2\n", "feat two")?
+        std.sys.write_text("$work/f1.txt", "1, fixed\n")?
+        let _ = git(work, ["add", "f1.txt"])
+        std.sys.write_text("$work/a.txt", "in progress\n")?
+        a.refresh()
+        select(mut a, "feat one")
+        press(mut a, "wa")?
+        assert subjects(work, "origin/main..HEAD") == "feat two,feat one"
+        assert git(work, ["show", "HEAD~1:f1.txt"]) == "1, fixed"
+        assert git(work, ["status", "--short"]) == " M a.txt"
+    }
+}
+
+test "b switches to a branch or makes the one that was typed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "bmain\n")?
+        assert a.repo.branch == "main"
+        press(mut a, "bbrand-new\n")?
+        assert a.repo.branch == "brand-new" && a.repo.upstream == ""
+        let _ = git("${t.path()}/work", ["branch", "brand-new-longer"])
+        press(mut a, "bbrand-new\n")?
+        assert a.repo.branch == "brand-new" && !a.failed
+    }
+}
+
+test "in a stack a branch has only its own commits, and says when it needs restacking" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "-c", "top"])
+        commit(work, "top.txt", "t\n", "on top")?
+        std.sys.write_text("$work/.git/gh-stack", "{\"schemaVersion\":1,\"stacks\":[{\"trunk\":{\"branch\":\"main\"},\"branches\":[{\"branch\":\"feat\"},{\"branch\":\"top\"}]}]}")?
+        a.refresh()
+        assert a.repo.base == "feat"
+        assert a.repo.commits[0].ahead && !a.repo.commits[1].ahead
+        let .Some(s) = a.repo.stack else { assert false; return }
+        assert !s.branches[0].stale && !s.branches[1].stale
+        assert a.entries[0] == .Branch(1) && a.entries[1] == .Branch(0)
+
+        press(mut a, "g")?
+        a.cursor = 1
+        press(mut a, "\n")?
+        assert a.repo.branch == "feat" && a.repo.base == "origin/main"
+        commit(work, "f2.txt", "2\n", "feat two")?
+        a.refresh()
+        let .Some(moved) = a.repo.stack else { assert false; return }
+        assert moved.branches[1].stale
+    }
+}
+
+test "a queue stops at the step that fails" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = a.begin([
+            hotfoot.app.Step { task: .Fork, argv: ["gh", "api", "user"], capture: "{login}" },
+            hotfoot.app.Step { task: .Push, argv: ["git", "push", "{login}", "HEAD"] },
+        ], "done")
+        let .Run { argv, .. } = a.finished(.Fork, true, "danielroe\n", "") else { assert false; return }
+        assert argv[2] == "danielroe"
+        assert a.finished(.Push, false, "", "no") is .None && a.failed && a.busy is .None
+
+        let _ = a.begin([
+            hotfoot.app.Step { task: .Fork, argv: ["gh", "api", "user"], capture: "{login}" },
+            hotfoot.app.Step { task: .Push, argv: ["git", "push", "{login}", "HEAD"] },
+        ], "done")
+        assert a.finished(.Fork, false, "", "no network") is .None
+        assert a.queue.len() == 0 && a.failed
+    }
+}
+
+test "a target names a remote only when that remote exists" {
+    assert hotfoot.app.split_target("origin/feat/x", ["origin", "danielroe"], "origin") == ("origin", "feat/x")
+    assert hotfoot.app.split_target("danielroe/x", ["origin", "danielroe"], "origin") == ("danielroe", "x")
+    assert hotfoot.app.split_target("feat/x", ["origin"], "origin") == ("origin", "feat/x")
+}
+
+test "the first push asks before it goes to a branch that exists, however that is typed" {
+    provide { std.sys.Host } {
+        for typed in ["main", "origin/main"] {
+            let t = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let a = start(t.path())?
+            press(mut a, "P")?
+            let _ = a.key(.Changes, 'u', terminal.MOD_CTRL)
+            press(mut a, typed)?
+            if typed == "main" { let _ = a.key(.Changes, terminal.KEY_DOWN, 0) }
+            press(mut a, "\n")?
+            assert question(a) == "Push feat to origin/main?"
+            assert subjects("${t.path()}/remote", "main") == "first"
+        }
+    }
+}
+
+test "rewording the last commit leaves what is staged as it is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["branch", "same-place"])
+        std.sys.write_text("$work/a.txt", "staged\n")?
+        let _ = git(work, ["add", "a.txt"])
+        std.sys.write_text("$work/f1.txt", "not staged\n")?
+        a.refresh()
+        select(mut a, "feat one")
+        a.show_selected()
+        press(mut a, "wr!\n")?
+        assert subjects(work, "origin/main..HEAD") == "feat one!"
+        assert a.diff.rows.find_index({ r => r.text == "feat one!" }) is .Some(_)
+        assert git(work, ["status", "--short"]) == "M  a.txt\n M f1.txt"
+        assert git(work, ["rev-parse", "same-place"]) == git(work, ["rev-parse", "HEAD"])
+        press(mut a, "zy")?
+        assert subjects(work, "origin/main..HEAD") == "feat one"
+        assert git(work, ["rev-parse", "same-place"]) == git(work, ["rev-parse", "HEAD"])
+        assert git(work, ["status", "--short"]) == "M  a.txt\n M f1.txt"
+    }
+}
+
+test "the author of one commit changes, and nothing else about it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["commit", "--quiet", "--amend", "--author=Agent <bot@x.dev>", "--date=2020-01-02T03:04:05Z", "-m", "feat one\n\nThe reason."])
+        commit(work, "f2.txt", "2\n", "feat two")?
+        let me = git(work, ["log", "-1", "--format=%an"])
+        a.refresh()
+        select(mut a, "feat one")
+        press(mut a, "woNora O'Neil <nora@x.dev>\n")?
+        assert !a.failed
+        assert git(work, ["log", "-1", "--format=%an <%ae> %ad %B", "--date=short", "HEAD~1"]) == "Nora O'Neil <nora@x.dev> 2020-01-02 feat one\n\nThe reason."
+        assert git(work, ["log", "-1", "--format=%an"]) == me
+    }
+}
+
+test "the author of a commit and all above it changes to one from the list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        for n in ["two", "three"] { commit(work, "$n.txt", "$n\n", "feat $n")? }
+        let me = git(work, ["log", "-1", "--format=%an"])
+        let _ = git(work, ["commit", "--quiet", "--amend", "--no-edit", "--author=Someone Else <s@x.dev>"])
+        a.refresh()
+        select(mut a, "feat two")
+        press(mut a, "wOsomeone\n")?
+        assert a.message == "Author is now Someone Else <s@x.dev>"
+        assert git(work, ["log", "--format=%an"]) == "Someone Else\nSomeone Else\n$me\n$me"
+        select(mut a, "feat three")
+        press(mut a, "wonot an author\n")?
+        assert a.failed && git(work, ["log", "-1", "--format=%an"]) == "Someone Else"
+    }
+}
+
+test "the whole message opens in the editor, for the last commit and for an older one, and can be undone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        commit(work, "f2.txt", "2\n", "feat two")?
+        a.refresh()
+        let head = git(work, ["rev-parse", "HEAD"])
+        a.wanted = hotfoot.editor.Wanted { user: "vim -f" }
+        select(mut a, "feat two")
+        let _ = a.key(.Changes, 'w', 0)
+        let .Shell { argv, .. } = a.key(.Changes, 'e', 0) else { assert false; return }
+        assert argv == ["git", "-c", "core.editor=vim -f", "commit", "--amend", "--only", "--allow-empty"]
+        let _ = git(work, ["commit", "--quiet", "--amend", "-m", "written in the editor"])
+        a.refresh()
+        press(mut a, "zy")?
+        assert git(work, ["rev-parse", "HEAD"]) == head
+
+        select(mut a, "feat one")
+        let _ = a.key(.Changes, 'w', 0)
+        let .Shell { argv: older, .. } = a.key(.Changes, 'e', 0) else { assert false; return }
+        let editor = older.find_index({ w => w == "core.editor=vim -f" }) ?? 999
+        assert !older.contains("core.editor=true")
+        older[editor] = "core.editor=sh -c 'echo edited > \"$1\"' -"
+        let words = with_editor(a, older)?
+        let _ = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, words))?
+        assert subjects(work, "origin/main..HEAD") == "feat two,edited"
+    }
+}
+
+test "a message edited in the editor can be undone after a restart, but not once there are newer commits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        select(mut a, "feat one")
+        let _ = a.key(.Changes, 'w', 0)
+        let _ = a.key(.Changes, 'e', 0)
+        a.refresh()
+        let _ = git(work, ["commit", "--quiet", "--amend", "-m", "edited"])
+        a.refresh()
+        let again = hotfoot.app.App.new(work)
+        again.refresh()
+        press(mut again, "z")?
+        assert again.mode is .Confirm { text, .. } && text.contains("Reworded")
+        commit(work, "f3.txt", "3\n", "feat three")?
+        a.refresh()
+        press(mut a, "z")?
+        assert a.failed && a.mode is .Browse
+    }
+}
+
+test "an undo after closing the editor without a change is not taken for the edit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        select(mut a, "feat one")
+        press(mut a, "wr!\n")?
+        select(mut a, "feat one!")
+        let _ = a.key(.Changes, 'w', 0)
+        let _ = a.key(.Changes, 'e', 0)
+        a.refresh()
+        press(mut a, "zyz")?
+        assert a.mode is .Browse && a.message == "There is nothing to undo"
+    }
+}
+
+test "a commit made after closing the editor without a change is not taken for the edit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        select(mut a, "feat one")
+        let _ = a.key(.Changes, 'w', 0)
+        let _ = a.key(.Changes, 'e', 0)
+        a.refresh()
+        commit(work, "f3.txt", "3\n", "feat three")?
+        a.refresh()
+        press(mut a, "z")?
+        assert a.mode is .Browse && a.message == "There is nothing to undo"
+    }
+}
+
+test "an author needs a name and an address" {
+    assert hotfoot.app.is_author("A B <a@b.c>")
+    for bad in ["A B", "<a@b.c>", "A <>", "A <a@b.c", "A <a> <b>", ""] { assert !hotfoot.app.is_author(bad) }
+}
+
+test "creating a branch rejects invalid names and allows valid ones" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        for name in ["-bad", "bad..name"] {
+            let _ = a.switch_to(name, true)
+            assert a.failed && a.message == "$name isn't a valid branch name"
+            assert git("${t.path()}/work", ["branch", "--show-current"]) == "feat"
+        }
+        let _ = a.switch_to("valid/topic", true)
+        assert !a.failed
+        assert git("${t.path()}/work", ["branch", "--show-current"]) == "valid/topic"
+    }
+}
+
+test "a rescheduled reword keeps its message file until continuation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let target = git(work, ["rev-parse", "HEAD"])
+        commit(work, "second.txt", "second\n", "second")?
+        let hooks = "$work/.git/review-hooks"
+        std.sys.Fs.make_dir_all(hooks)?
+        std.sys.write_text("$hooks/commit-msg", "#!/bin/sh\nexit 1\n")?
+        let _ = std.sys.Process.run_status(hotfoot.repo.program(work, ["/bin/chmod", "+x", "$hooks/commit-msg"]))?
+        let _ = git(work, ["config", "core.hooksPath", hooks])
+        let _ = git(work, ["config", "rebase.rescheduleFailedExec", "true"])
+        a.refresh()
+        let effect = a.reword(target, "changed subject")
+        drive(mut a, move effect)?
+        assert a.repo.operation == .Rebase
+        let _ = git(work, ["config", "core.hooksPath", "/dev/null"])
+        let why = hotfoot.repo.attempt(work, ["-c", "core.editor=true", "rebase", "--continue"])
+        assert why is .None
+        assert git(work, ["log", "-1", "--format=%s", "HEAD~1"]) == "changed subject"
+        a.refresh()
+        for entry in std.sys.Fs.list("$work/.git")? { assert !entry.name.starts_with("hotfoot-message") }
+    }
+}

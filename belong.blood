@@ -1,0 +1,129 @@
+/// Finding the commits of this branch that last changed the lines now staged, which is where a fix to
+/// them usually belongs. `A` adds what is staged to the one that is selected.
+namespace hotfoot.app
+
+const MOST_STAGED: u64 = 1_000_000
+const MOST_FILES: u64 = 12
+const MOST_RANGES: u64 = 100
+
+/// What to find out about one file: who wrote these lines, and the lines around each place where
+/// lines were added.
+pub struct Lineage {
+    pub path: str
+    pub lines: Vec<(u64, u64)> = []
+    pub gaps: Vec<(u64, u64)> = []
+}
+
+pub struct Belong {
+    /// The state of the index and the branch that `found` is for, and the one being looked into.
+    pub known: str = ""
+    pub asking: str = ""
+    /// The staged changes have been read, and these files are left.
+    pub read: bool = false
+    pub left: Vec<Lineage> = []
+    /// How many of the lines each commit wrote, by its hash.
+    pub counts: Vec<(str, u64)> = []
+    pub found: Vec<(str, u64)> = []
+}
+
+priv fn App.staged_state(a: App) -> str {
+    if !has_staged(a) || a.repo.operation != .None || a.repo.commits.find_index({ c => c.ahead }) is .None { return "" }
+    "${a.repo.head}\0${a.repo.base_oid}\0${a.repo.status_text}"
+}
+
+pub fn App.wants_belong(mut a: App) -> Effect {
+    let state = a.staged_state()
+    if state == a.belong.known { return .None }
+    if state.len() == 0 { a.belong = Belong {}; a.rev += 1; return .None }
+    a.belong = Belong { found: a.belong.found.clone(), known: a.belong.known.clone(), asking: state }
+    .Run { task: .Belong, argv: [
+        "git", "-c", "core.quotePath=false", "--no-optional-locks", "diff", "--cached", "--unified=1", "--no-renames", "--diff-filter=M", "--no-color", "--no-ext-diff",
+        "--src-prefix=a/", "--dst-prefix=b/",
+    ] }
+}
+
+/// Takes the staged changes, and then the authors of the lines in one file after the other.
+pub fn App.heard_belong(mut a: App, ok: bool, stdout: str) -> Effect {
+    if a.belong.asking != a.staged_state() { a.belong.asking = ""; return .None }
+    if !a.belong.read {
+        a.belong.read = true
+        if ok && stdout.len() <= MOST_STAGED { a.belong.left = lineage(stdout) }
+    } else if a.belong.left.len() > 0 {
+        let asked = a.belong.left[0].clone()
+        a.belong.left = a.belong.left[1..].to_vec()
+        if ok { a.belong.counts = tally(asked, stdout, a.belong.counts) }
+    }
+    if a.belong.left.len() > 0 {
+        let next = a.belong.left[0].clone()
+        let argv: Vec<str> = ["git", "--no-optional-locks", "blame", "--porcelain"]
+        for (from, to) in next.lines { argv.push("-L"); argv.push("$from,$to") }
+        for (from, to) in next.gaps { argv.push("-L"); argv.push("$from,$to") }
+        argv.push(if a.repo.base.len() > 0 { "${a.repo.base}..HEAD" } else { "HEAD" })
+        argv.push("--")
+        argv.push(next.path)
+        return .Run { task: .Belong, argv }
+    }
+    // Lines from before this branch are put down to the commit it starts from.
+    a.belong.found.clear()
+    for (hash, n) in a.belong.counts { if a.repo.commits.find_index({ c => c.ahead && c.hash == hash }) is .Some(_) { a.belong.found.push((hash.clone(), n)) } }
+    a.belong.known = a.belong.asking.clone()
+    a.rev += 1
+    .None
+}
+
+/// How many of the staged lines the commit `hash` of this branch wrote.
+pub fn App.belongs(a: App, hash: str) -> u64 {
+    if !has_staged(a) { return 0 }
+    for (h, n) in a.belong.found { if h == hash { return n } }
+    0
+}
+
+/// The lines of the old files that a diff with one line of context replaces or adds to.
+pub fn lineage(diff: str) -> Vec<Lineage> {
+    let d = hotfoot.diff.parse(diff)
+    let out: Vec<Lineage> = []
+    let i: u64 = 0
+    while i < d.rows.len() {
+        if !(d.rows[i].kind is .Add | .Del) { i += 1; continue }
+        let start = i
+        let (from, to): (u64, u64) = (0, 0)
+        while i < d.rows.len() && d.changed_at(i) {
+            if d.rows[i].kind == .Del { if from == 0 { from = d.rows[i].old }; to = d.rows[i].old }
+            i += 1
+        }
+        let path = d.hunks[d.rows[start].hunk ?? 0].path.clone()
+        if out.len() == 0 || out[out.len() - 1].path != path {
+            if out.len() == MOST_FILES { break }
+            out.push(Lineage { path })
+        }
+        let n = out.len() - 1
+        if out[n].lines.len() + out[n].gaps.len() >= MOST_RANGES { continue }
+        if from > 0 { out[n].lines.push((from, to)) }
+        else if start > 0 && d.rows[start - 1].kind == .Context && i < d.rows.len() && d.rows[i].kind == .Context { out[n].gaps.push((d.rows[start - 1].old, d.rows[i].old)) }
+    }
+    let some: Vec<Lineage> = []
+    for l in out { if l.lines.len() + l.gaps.len() > 0 { some.push(l.clone()) } }
+    some
+}
+
+/// Adds what `git blame --porcelain` said about `asked` to `counts`. Lines added between two others
+/// belong to a commit only if it wrote both.
+pub fn tally(asked: Lineage, blame: str, counts: Vec<(str, u64)>) -> Vec<(str, u64)> {
+    let writer: Map<u64, str> = Map.new()
+    for line in blame.split("\n") {
+        let f = line.split(" ")
+        if f.len() < 3 || f[0].len() < 40 || line.starts_with("\t") { continue }
+        let at: Option<u64> = try std.num.parse_u64(f[2])
+        if at is .Some(n) { writer.insert(n, f[0].clone()) }
+    }
+    let out = counts.clone()
+    for (from, to) in asked.lines { for n in from..to + 1 { if writer.lookup(n) is .Some(hash) { count(mut out, hash) } } }
+    for (from, to) in asked.gaps {
+        if writer.lookup(from) is .Some(above) && writer.lookup(to) is .Some(below) && above == below { count(mut out, above) }
+    }
+    out
+}
+
+priv fn count(mut counts: Vec<(str, u64)>, hash: str) {
+    if counts.find_index({ c => c.0 == hash }) is .Some(i) { counts[i] = (hash.clone(), counts[i].1 + 1) } else { counts.push((hash.clone(), 1u64)) }
+}

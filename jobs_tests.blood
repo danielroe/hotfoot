@@ -1,0 +1,43 @@
+/// Commands that run beside the event loop.
+namespace hotfoot.jobs_tests
+
+/// Asks for a finished job as the event loop does, for up to five seconds.
+priv fn finish(mut jobs: Vec<hotfoot.jobs.Job>) -> Option<hotfoot.jobs.Finished> needs { std.sys.Host } {
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < end {
+        let done = hotfoot.jobs.take_finished(mut jobs)
+        if done.len() > 0 { return .Some(done[0].clone()) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+test "a command that writes more than a pipe holds finishes, with everything it wrote" {
+    provide { std.sys.Host } {
+        for task in [hotfoot.app.Task.Show, .PullList] {
+            let jobs: Vec<hotfoot.jobs.Job> = Vec.new_linear()
+            defer hotfoot.jobs.abandon(move jobs)
+            let cmd = hotfoot.repo.program("/", ["/bin/sh", "-c", "i=0; while [ $$i -lt 40000 ]; do echo 0123456789; i=$$((i+1)); done"])
+            assert hotfoot.jobs.start(mut jobs, 0, task, cmd) is .None
+            let .Some(f) = finish(mut jobs) else { assert false; return }
+            assert f.ok && f.stdout.len() == 440_000
+        }
+    }
+}
+
+test "a slow diff is given up only once the selection has moved on" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let jobs: Vec<hotfoot.jobs.Job> = Vec.new_linear()
+            defer hotfoot.jobs.abandon(move jobs)
+            assert hotfoot.jobs.start(mut jobs, 0, .Show, hotfoot.repo.program("/", ["/bin/sleep", "20"])) is .None
+            hotfoot.jobs.drop_slow(mut jobs, 0)
+            assert hotfoot.jobs.has(jobs, 0, .Show)
+            std.sys.Clock.TestControl.advance(std.time.nanos(hotfoot.jobs.SLOW_NS))
+            hotfoot.jobs.drop_slow(mut jobs, 1)
+            assert hotfoot.jobs.has(jobs, 0, .Show)
+            hotfoot.jobs.drop_slow(mut jobs, 0)
+            assert !hotfoot.jobs.has(jobs, 0, .Show)
+        }
+    }
+}

@@ -1,0 +1,111 @@
+namespace hotfoot.search_tests
+
+priv fn typed(mut a: hotfoot.app.App, pane: hotfoot.app.Pane, text: [u8]) needs { std.sys.Host } {
+    for c in text { let _ = a.key(pane, c.to_u32(), 0) }
+}
+
+/// `feat` with two commits about alpha and beta, the alpha one with more than one change.
+priv fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    hotfoot.history_tests.commit("$root/work", "alpha.txt", "first alpha\nsecond beta\nthird alpha\n", "add alpha")?
+    hotfoot.history_tests.commit("$root/work", "beta.txt", "beta content\n", "add beta")?
+    a.refresh()
+    let _ = a.tick(a.read_at + 5_000_000_000)
+    a
+}
+
+priv fn subject(a: hotfoot.app.App) -> str { if a.selected() is .Some(.Commit(i)) { a.repo.commits[i].subject.clone() } else { "" } }
+
+test "a search finds while it is typed, goes on with n and N, and esc puts the cursor back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let was = subject(a)
+        typed(mut a, .Changes, b"/alp")
+        assert subject(a) == "add alpha" && a.search_place().0 == 1
+        typed(mut a, .Changes, b"zz")
+        assert subject(a) == was && a.search_place().1 == 0
+        let _ = a.key(.Changes, terminal.KEY_ESCAPE, 0)
+        assert subject(a) == was && a.mode is .Browse && !a.failed
+        typed(mut a, .Changes, b"/")
+        a.paste("alp")
+        assert subject(a) == "add alpha" && a.search_place().0 == 1
+        let _ = a.key(.Changes, terminal.KEY_ESCAPE, 0)
+
+        hotfoot.history_tests.select(mut a, "add alpha")
+        a.show_selected()
+        a.diff_cursor = 0
+        typed(mut a, .Diff, b"/ALPHA")
+        let _ = a.key(.Diff, terminal.KEY_ENTER, 0)
+        let (at, of) = a.search_place()
+        assert at == 1 && of > 2
+        typed(mut a, .Diff, b"nn")
+        assert a.search_place().0 == 3 && a.diff.rows[a.diff_cursor].text.contains("alpha")
+        typed(mut a, .Diff, b"NNN")
+        assert a.search_place().0 == of
+    }
+}
+
+test "n in the diff goes to changes unless this diff was searched" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        typed(mut a, .Changes, b"/alpha\r")
+        a.catch_up()
+        a.diff_cursor = 0
+        typed(mut a, .Diff, b"n")
+        assert a.diff.changed_at(a.diff_cursor)
+        typed(mut a, .Diff, b"/alpha.txt\r")
+        assert a.sought(.Diff) == "alpha.txt" && a.sought(.Changes) == ""
+        hotfoot.history_tests.select(mut a, "add beta")
+        a.show_selected()
+        a.diff_cursor = 0
+        typed(mut a, .Diff, b"n")
+        assert a.sought(.Diff) == "" && a.diff.changed_at(a.diff_cursor)
+    }
+}
+
+test "matches are lit and counted, and a search that finds nothing says so" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        typed(mut a, .Changes, b"/BETA\r")
+        let g = terminal.new_grid(60, 20)
+        hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+        let lit: u64 = 0
+        let foot = ""
+        for x in 0..60u64 {
+            foot.push(terminal.cell_text(g, x, 19))
+            for y in 0..19u64 { if terminal.cell_style(g, x, y) == a.palette().found() { lit += 1 } }
+        }
+        assert lit == 4 && foot.contains("BETA 1 of 1")
+        typed(mut a, .Changes, b"/nowhere\r")
+        assert a.failed && a.sought(.Changes) == ""
+    }
+}
+
+test "braces go from file to file, and f still folds the commit from its diff" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("$work/one.txt", "1\n")?
+        std.sys.write_text("$work/two.txt", "2\n")?
+        hotfoot.history_tests.commit(work, "three.txt", "3\n", "three files")?
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "three files")
+        a.show_selected()
+        typed(mut a, .Diff, b"}")
+        let first = a.diff_cursor
+        assert a.diff.rows[first].kind == .File
+        typed(mut a, .Diff, b"}")
+        assert a.diff_cursor > first && a.diff.rows[a.diff_cursor].kind == .File
+        typed(mut a, .Diff, b"{")
+        assert a.diff_cursor == first
+        assert a.key(.Diff, 'f', 0) is .Run { task, .. } && task == .Rebase
+    }
+}

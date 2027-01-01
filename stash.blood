@@ -1,0 +1,57 @@
+/// Creating, applying, popping and dropping git stashes.
+namespace hotfoot.app
+
+/// Lists the stashes, or only counts them again.
+pub fn App.fold_stashes(mut a: App) {
+    a.stashes_open = !a.stashes_open
+    a.rearrange()
+}
+
+/// Every stash on a line, for the diff pane.
+pub fn App.stash_list(a: App) -> str {
+    let out: Vec<str> = []
+    for s in a.repo.stashes { out.push("${s.ref_name}  ${s.subject}") }
+    std.text.join(out, "\n")
+}
+
+pub fn App.ask_stash(mut a: App) {
+    if !a.on_branch() { return }
+    if a.repo.files.len() == 0 { a.complain("There is nothing to stash"); return }
+    for f in a.repo.files {
+        if f.area == .Conflicted { a.complain("Resolve conflicts before stashing"); return }
+    }
+    a.mode = .Ask { label: "Stash message", input: hotfoot.input.Input {}, purpose: .Stash }
+}
+
+pub fn App.stash_push(mut a: App, message: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let argv: Vec<str> = ["git", "stash", "push", "--include-untracked"]
+    if message.len() > 0 { argv.push("-m"); argv.push(message.clone()) }
+    a.begin([act(.Stash, argv)], "Stashed")
+}
+
+pub fn App.ask_stash_menu(mut a: App, i: u64) {
+    if i >= a.repo.stashes.len() { return }
+    let s = a.repo.stashes[i].clone()
+    a.mode = .Menu {
+        title: "${s.ref_name} ${s.subject}",
+        choices: [choice('p', "pop (apply and drop)"), choice('a', "apply and keep"), choice('d', "drop")],
+        menu: .Stash(i),
+    }
+}
+
+pub fn App.ask_drop_stash(mut a: App, i: u64) {
+    if i >= a.repo.stashes.len() { return }
+    let s = a.repo.stashes[i].clone()
+    a.ask("Drop ${s.ref_name} ${s.subject}? git keeps no other copy of it", [act(.Stash, ["git", "stash", "drop", s.ref_name.clone()])], "Dropped ${s.ref_name}")
+}
+
+pub fn App.stash_action(mut a: App, i: u64, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if i >= a.repo.stashes.len() { return .None }
+    let s = a.repo.stashes[i].clone()
+    match key {
+        'p' => a.begin([act(.Stash, ["git", "stash", "pop", s.ref_name.clone()])], "Popped ${s.ref_name}"),
+        'a' => a.begin([act(.Stash, ["git", "stash", "apply", s.ref_name.clone()])], "Applied ${s.ref_name}"),
+        'd' => { a.ask_drop_stash(i); .None }
+        _ => .None,
+    }
+}

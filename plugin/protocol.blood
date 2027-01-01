@@ -1,0 +1,221 @@
+/// The Rex block plugin protocol: JSON lines on two pipes, and one Unix socket for each open
+/// terminal. Rex has not published it, so every message shape lives in this file.
+namespace hotfoot.protocol
+
+pub const REVISION: u64 = 69
+pub const CREATOR: str = "dev.roe.hotfoot"
+
+pub const FRAME_INPUT: u8 = 1
+pub const FRAME_RESIZE: u8 = 2
+
+const FRAME_HEADER: u64 = 5
+const LONGEST_FRAME: u64 = 16_777_216
+
+@derive(Copy, std.Json)
+pub struct Size {
+    pub columns: u32 = 80
+    pub rows: u32 = 24
+    /// A cell's size in pixels, or 0 when Rex doesn't say.
+    pub cell_width: u32 = 0
+    pub cell_height: u32 = 0
+}
+
+@derive(std.Json)
+pub struct Options {
+    pub cwd: str = ""
+    pub group: str = ""
+}
+
+/// Any message from the server, with the fields hotfoot reads.
+@derive(std.Json)
+pub struct Message {
+    @std.Json(rename: "type") pub kind: str
+    pub id: Option<u64>
+    pub api_revision: u64 = 0
+    pub data_endpoint: str = ""
+    pub block_id: str = ""
+    pub session_id: str = ""
+    pub flavor: str = ""
+    pub options: Option<std.json.Value>
+    pub stream_id: Option<u64>
+    pub token: str = ""
+    pub size: Option<Size>
+    pub method: str = ""
+    pub seq: u64 = 0
+}
+
+/// The commands Rex offers for a hotfoot pane, and the key that does the same inside it.
+pub const COMMANDS: [(str, str, u8); 12] = [
+    ("commit", "Commit", 'c'),
+    ("sign", "Sign Unsigned Commits", 'S'),
+    ("undo", "Undo", 'z'),
+    ("uncommit", "Uncommit", 'U'),
+    ("pull", "Pull", 'p'),
+    ("push", "Push", 'P'),
+    ("push_to", "Push to Another Branch\u{2026}", 't'),
+    ("update", "Rebase onto Main", 'u'),
+    ("branch", "Switch Branch or Check Out a PR\u{2026}", 'b'),
+    ("stack", "Stack\u{2026}", 's'),
+    ("fork", "Push to My Fork\u{2026}", 'F'),
+    ("merge", "Merge or Queue Pull Request\u{2026}", 'm'),
+]
+
+pub fn key_of(method: str) -> Option<u8> {
+    for (name, _, key) in COMMANDS { if name == method { return .Some(key) } }
+    .None
+}
+
+pub fn parse(line: [u8]) -> Message fails { std.json.Bad } {
+    std.json.decode_bytes<Message>(line)?
+}
+
+/// Lua has one empty table for lists and objects, so no options can arrive as `[]`.
+pub fn options_of(m: Message) -> Options {
+    let .Some(v) = m.options else { return Options {} }
+    try { std.json.decode<Options>(std.json.encode(v))? } catch { std.json.Bad { .. } => Options {} }
+}
+
+pub fn welcome(server_revision: u64) -> str {
+    let revision = if server_revision == 0 { REVISION } else { std.num.min<u64>(server_revision, REVISION) }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "welcome")
+        w.field_u64("api_revision", revision)
+        w.field_str("version", "0.1.0")
+        w.field_array("creators") { mut w =>
+            w.object { mut w =>
+                w.field_str("name", CREATOR)
+                w.field_str("title", "Hotfoot")
+                w.field_str("description", "Git status, history and diffs.")
+                w.field_bool("data_streams", true)
+                w.field_object("api") { mut w =>
+                    w.field_object("methods") { mut w => for (name, title, _) in COMMANDS { method(mut w, name, title) } }
+                }
+                w.field_array("flavors") { mut w =>
+                    flavor(mut w, "changes", "Changes", "Changed files and the commits on this branch.")
+                    flavor(mut w, "diff", "Diff", "The diff of whatever is selected in Changes.")
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn method(mut w: std.json.Writer, name: str, title: str) {
+    w.field_object(name) { mut w =>
+        w.field_str("description", title)
+        for schema in ["input_schema", "output_schema"] {
+            w.field_object(schema) { mut w =>
+                w.field_str("type", "object")
+                w.field_bool("additionalProperties", false)
+            }
+        }
+        w.field_object("action") { mut w => w.field_str("title", "Hotfoot: $title") }
+    }
+}
+
+priv fn flavor(mut w: std.json.Writer, name: str, title: str, about: str) {
+    w.object { mut w =>
+        w.field_str("name", name)
+        w.field_str("title", title)
+        w.field_str("description", about)
+        w.field_array("ui") { mut w => w.str("terminal") }
+        w.field_object("options_schema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                w.field_object("cwd") { mut w =>
+                    w.field_str("type", "string")
+                    w.field_str("description", "A directory in the repository.")
+                }
+                w.field_object("group") { mut w =>
+                    w.field_str("type", "string")
+                    w.field_str("description", "Blocks with the same group share a selection.")
+                }
+            }
+        }
+    }
+}
+
+pub fn reply(id: u64) -> str {
+    "{\"type\":\"reply\",\"id\":$id}"
+}
+
+pub fn answer(id: u64) -> str {
+    "{\"type\":\"reply\",\"id\":$id,\"result\":{}}"
+}
+
+pub fn refuse(id: u64, code: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "reply")
+        w.field_u64("id", id)
+        w.field_object("error") { mut w =>
+            w.field_str("code", code)
+            w.field_str("message", message)
+        }
+    }
+    w.finish()
+}
+
+pub fn ack(block: str, seq: u64) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "ack")
+        w.field_str("block_id", block)
+        w.field_u64("seq", seq)
+    }
+    w.finish()
+}
+
+/// Says a block's program is done, so that Rex closes the block. `sent` is the number of bytes
+/// written to the stream after the token.
+pub fn closed(block: str, stream: u64, sent: u64) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "data.closed")
+        w.field_str("block_id", block)
+        w.field_u64("stream_id", stream)
+        w.field_u64("count", sent)
+        w.field_str("terminal_result", "done")
+    }
+    w.finish()
+}
+
+/// What the plugin writes first on a terminal's socket: a version byte and the 16-byte token.
+pub fn stream_hello(token: str) -> Vec<u8> fails { std.Malformed } {
+    let raw = std.enc.base64_decode_vec(token.trim_matches("="), std.enc.Base64.UrlNoPad)?
+    if raw.len() != 16 { fail std.Malformed { at: raw.len() } }
+    let out: Vec<u8> = [1]
+    out.append_copy(raw)
+    out
+}
+
+/// One frame from the server: a type byte, a big-endian length and a payload.
+@derive(Copy)
+pub struct Frame {
+    pub kind: u8
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Copy)
+pub enum Next { Frame(Frame), Partial, Broken }
+
+/// The frame that starts at `at` in `buf`.
+pub fn next_frame(buf: [u8], at: u64) -> Next {
+    if buf.len() < at + FRAME_HEADER { return .Partial }
+    let r = std.bytes.Reader.new(buf[at..])
+    let kind = r.u8() ?? 0
+    let len = (r.u32_be() ?? 0).to_u64()
+    if len > LONGEST_FRAME { return .Broken }
+    let from = at + FRAME_HEADER
+    if buf.len() < from + len { return .Partial }
+    .Frame(Frame { kind, from, to: from + len })
+}
+
+pub fn resize_of(payload: [u8]) -> Option<Size> {
+    let r = std.bytes.Reader.new(payload)
+    let .Some(columns) = r.u32_be() else { return .None }
+    let .Some(rows) = r.u32_be() else { return .None }
+    .Some(Size { columns, rows, cell_width: r.u32_be() ?? 0, cell_height: r.u32_be() ?? 0 })
+}

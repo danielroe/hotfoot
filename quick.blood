@@ -1,0 +1,101 @@
+/// What the plain keys do with the selected row. A question comes first only for what undo can't put
+/// right, such as a commit that others may have already.
+namespace hotfoot.app
+
+/// Runs `steps`, after a question when they rewrite something that is pushed.
+pub fn App.run_or_ask(mut a: App, pushed: bool, text: str, steps: Vec<Step>, done: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if !pushed { return a.begin(steps, done) }
+    a.ask(text, steps, done)
+    .None
+}
+
+/// The selected commit, if it is one that this branch adds.
+pub fn App.own_commit(a: App) -> Option<u64> {
+    if a.selected() is .Some(.Commit(i)) && a.repo.commits[i].ahead { .Some(i) } else { .None }
+}
+
+/// Folds the selected commit into the one under it.
+pub fn App.fold_commit(mut a: App, i: u64) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if !a.on_branch() { return .None }
+    let c = a.repo.commits[i].clone()
+    let .Some(s) = a.rebase(c.hash, .Fold, 1, "") else { return .None }
+    let under = a.repo.commits[i + 1].clone()
+    a.run_or_ask(under.pushed(), "Fold ${c.short()} into ${under.short()} ${under.subject}? That is pushed already", [s], "Folded into ${under.subject}")
+}
+
+/// Adds what is staged to the selected commit, or else to the last one.
+pub fn App.add_staged(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if a.repo.commits.len() == 0 || !has_staged(a) { a.complain("Nothing is staged"); return .None }
+    let i: u64 = if a.selected() is .Some(.Commit(k)) { k } else { 0 }
+    if !a.on_branch() { return .None }
+    let c = a.repo.commits[i].clone()
+    if !c.ahead { a.complain("Only commits on this branch can be rewritten"); return .None }
+    let text = "Add what is staged to ${c.short()} ${c.subject}? It is pushed already"
+    let done = "Added to ${c.subject}"
+    if i == 0 { return a.run_or_ask(c.pushed(), text, [act(.Amend, ["git", "commit", "--amend", "--no-edit"])], done) }
+    if a.rewritable(c.hash, 0) is .None { return .None }
+    let base = if c.parents == 0 { "--root" } else { "${c.hash}^" }
+    a.run_or_ask(c.pushed(), text, [
+        act(.Commit, ["git", "commit", "--fixup=${c.hash}"]),
+        act(.Rebase, ["git", "-c", "sequence.editor=true", "-c", "core.editor=true", "rebase", "--interactive", "--autosquash", "--autostash", "--update-refs", base]),
+    ], done)
+}
+
+/// Asks for the message of a commit of what is staged, or of every change when nothing is.
+pub fn App.write_message(mut a: App) needs { std.sys.Fs } {
+    if a.busy is .Some(t) { a.complain("Wait for the ${t.name()} to finish"); return }
+    let label = "Commit message"
+    let all = !has_staged(a)
+    if all {
+        let paths: Set<str> = Set.new()
+        for f in a.repo.files {
+            if f.area == .Conflicted { a.complain("Stage each conflicted file once it is resolved"); return }
+            let _ = paths.insert(f.path.clone())
+        }
+        if paths.len() == 0 { a.complain("There is nothing to commit"); return }
+        label = if paths.len() == 1 { "Commit the changed file" } else { "Commit all ${paths.len()} files" }
+    }
+    a.mode = .Ask { label, input: hotfoot.input.Input.of(a.draft(.Commit { all })), purpose: .Commit { all } }
+}
+
+pub fn App.commit(mut a: App, message: str, all: bool) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let steps: Vec<Step> = []
+    if all {
+        // The files that were counted in the question, and none that came since.
+        let list = ""
+        for f in a.repo.files { list = "$list${f.path}\0" }
+        let file = a.temp_path("paths")
+        if (try std.sys.write_text(file, list)) is .Err(e) { a.complain("Could not list the files: ${e.kind}"); return .None }
+        a.note_temp(file)
+        steps.push(act(.Commit, ["git", "--literal-pathspecs", "add", "--pathspec-from-file=$file", "--pathspec-file-nul"]))
+    }
+    steps.push(act(.Commit, ["git", "commit", "-m", message.clone()]))
+    a.begin(steps, "Committed ${named(message)}")
+}
+
+/// Fetches, then reads the repository and asks about the pull request again.
+pub fn App.read_all(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    a.forget_pull()
+    a.invalidate_conflicts()
+    if a.read(["remote"]).len() > 0 { return a.begin([act(.Fetch, ["git", "fetch", "--all", "--prune"])], "Fetched") }
+    a.refresh()
+    a.say("Read again")
+    .None
+}
+
+/// Continues or aborts what is in progress, or else merges the pull request.
+pub fn App.ask_next(mut a: App) { if a.repo.operation == .None { a.ask_merge() } else { a.ask_progress() } }
+
+/// The key that enter stands for in a menu: its first choice, unless that takes something back.
+pub fn usual(choices: Vec<hotfoot.pick.Choice>, menu: Menu) -> Option<u8> {
+    match menu {
+        .NewStack(_) => .Some('i'),
+        .Merge => if choices.len() > 0 && choices[0].key != 'd' { .Some(choices[0].key) } else { .None },
+        _ => if choices.len() > 0 { .Some(choices[0].key) } else { .None },
+    }
+}
+
+/// What the list of places to push to calls a fork. No branch can have this name.
+pub const FORK: str = "my fork\u{2026}"
+
+pub fn fork_item() -> hotfoot.pick.Item { hotfoot.pick.Item { value: FORK.clone(), detail: "made if there is none" } }

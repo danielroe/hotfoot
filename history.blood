@@ -1,0 +1,583 @@
+/// Pulling, pushing, rebasing, forking and stacking. Each action asks what it needs to, then
+/// answers the commands to run.
+namespace hotfoot.app
+
+pub fn act(task: Task, argv: Vec<str>) -> Step { Step { task, argv: argv.clone() } }
+
+pub fn choice(key: u8, label: str) -> hotfoot.pick.Choice { hotfoot.pick.Choice { key, label: label.clone() } }
+
+pub fn App.ask(mut a: App, text: str, steps: Vec<Step>, done: str) {
+    a.mode = .Confirm { text: text.clone(), question: .Run { steps: steps.clone(), done: done.clone() } }
+}
+
+pub fn App.read(a: App, args: Vec<str>) -> str needs { std.sys.Process } {
+    hotfoot.repo.stdout_of(a.repo.root, args).trim().clone()
+}
+
+/// False, with the reason on screen, while a rebase or merge waits or no branch is checked out.
+pub fn App.on_branch(mut a: App) -> bool {
+    if a.repo.operation != .None { a.complain("Finish the ${a.repo.operation} first: press m"); return false }
+    if a.repo.branch == "(detached)" { a.complain("No branch is checked out: press b"); return false }
+    true
+}
+
+// Pull and update
+
+pub fn App.pull(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if !a.on_branch() { return .None }
+    if a.repo.upstream.len() == 0 { a.complain("This branch isn't pushed, so there is nothing to pull"); return .None }
+    if a.repo.to_push > 0 && a.repo.commits.find_index({ c => c.older }) is .Some(_) { a.ask_pull(); return .None }
+    a.begin([pull_step()], "Pulled")
+}
+
+priv fn App.ahead(a: App) -> (u64, u64, bool) {
+    let count: u64 = 0
+    let pushed: u64 = 0
+    let merges = false
+    for c in a.repo.commits {
+        if !c.ahead { continue }
+        count += 1
+        if c.pushed() { pushed += 1 }
+        if c.parents > 1 { merges = true }
+    }
+    (count, pushed, merges)
+}
+
+priv fn commits(n: u64) -> str { if n == 1 { "1 commit" } else { "$n commits" } }
+
+pub fn App.ask_update(mut a: App) {
+    if !a.on_branch() { return }
+    if a.repo.trunk.len() == 0 { a.complain("There is no remote main branch to update from"); return }
+    if a.repo.stack is .Some(s) {
+        a.ask("Fetch ${s.trunk.branch} and restack all ${s.branches.len()} branches on it?", [act(.Stack, ["gh", "stack", "rebase"])], "Restacked")
+        return
+    }
+    let (count, pushed, merges) = a.ahead()
+    let base = a.repo.base.clone()
+    let remote = base.split("/")[0].clone()
+    let argv: Vec<str> = ["git", "-c", "core.editor=true", "rebase", "--autostash", "--update-refs"]
+    if merges { argv.push("--rebase-merges") }
+    argv.push(base.clone())
+    let note = if pushed > 0 { " ($pushed pushed)" } else { "" }
+    let warning = if a.repo.conflicts.len() > 0 { " It will stop on conflicts." } else { "" }
+    a.ask("Fetch $base and rebase ${commits(count)}$note onto it?$warning", [
+        act(.Fetch, ["git", "fetch", remote, hotfoot.repo.local_name(base)]),
+        act(.Rebase, argv),
+    ], "On top of $base")
+}
+
+// Push
+
+/// Where a branch goes when it is pushed.
+pub struct Target {
+    pub remote: str
+    pub branch: str
+    /// The branch already follows this one.
+    pub tracked: bool
+}
+
+/// Reads a branch's `remote` and `merge` settings, with a space between. A branch cut from main can follow main,
+/// and pushing it there is never what was meant, so that counts as following nothing.
+pub fn followed(line: str, branch: str, trunk: str) -> Option<Target> {
+    let f = line.trim().split(" ")
+    if f.len() != 2 || f[0] == "." || !f[1].starts_with("refs/heads/") { return .None }
+    let name = f[1][11..].clone()
+    if name != branch && "${f[0]}/$name" == trunk { return .None }
+    .Some(Target { remote: f[0].clone(), branch: name, tracked: true })
+}
+
+pub fn App.target(a: App) -> Target needs { std.sys.Process } {
+    let line = "${a.read(["config", "branch.${a.repo.branch}.remote"])} ${a.read(["config", "branch.${a.repo.branch}.merge"])}"
+    if followed(line, a.repo.branch, a.repo.trunk) is .Some(t) { return t }
+    Target { remote: a.push_remote(), branch: a.repo.branch.clone(), tracked: false }
+}
+
+pub fn App.push_remote(a: App) -> str needs { std.sys.Process } {
+    let chosen = a.read(["config", "remote.pushDefault"])
+    if chosen.len() > 0 { return chosen }
+    let all = a.read(["remote"]).split("\n")
+    for r in all { if r == "origin" { return r.clone() } }
+    all[0].clone()
+}
+
+pub fn App.push(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if !a.on_branch() { return .None }
+    let t = a.target()
+    if t.remote.len() == 0 { a.complain("This repository has no remote"); return .None }
+    let address = t.remote.contains("/") || t.remote.contains(":")
+    let name = "${if address { owner_of(t.remote) } else { t.remote.clone() }}/${t.branch}"
+    let spec = "HEAD:refs/heads/${t.branch}"
+    if a.pull_request is .Some(p) && a.asked_pull == a.repo.branch && p.state == "OPEN" && p.cross && !p.modifiable {
+        a.complain("Only its author can push to #${p.number}: press t to push somewhere else")
+        return .None
+    }
+    if !t.tracked { a.pick_first(name); return .None }
+    if a.repo.unfetched { a.complain("$name has commits you don't have: press p to pull"); return .None }
+    if a.repo.upstream.len() == 0 {
+        let argv: Vec<str> = ["git", "push"]
+        if !address { argv.push("--set-upstream") }
+        argv.push(t.remote.clone())
+        argv.push(spec)
+        return a.begin([act(.Push, argv)], "Pushed to $name")
+    }
+    if a.repo.to_push == 0 && a.repo.to_pull == 0 { a.say("$name is up to date"); return .None }
+    let r = a.repo.rewritten
+    if a.repo.to_push == 0 && (r.old == 0 || r.theirs > 0) { a.complain("$name is ahead of this branch: press p to pull"); return .None }
+    if a.repo.to_pull == 0 { return a.begin([act(.Push, ["git", "push", t.remote, spec])], "Pushed to $name") }
+
+    let seen = if a.repo.upstream_head.len() > 0 { a.repo.upstream_head.clone() } else { a.read(["rev-parse", "--verify", "--quiet", "@{upstream}"]) }
+    if r.old > 0 && r.theirs == 0 {
+        let gone = if r.gone == 0 { "" } else if r.gone == 1 { " 1 of them has no newer version here" } else { " ${r.gone} of them have no newer version here" }
+        let what = if a.repo.to_push == 0 { "Remove ${commits(r.old)} from $name?" } else { "Replace ${commits(r.old)} on $name with ${commits(a.repo.to_push)} from here?" }
+        a.ask("$what$gone", [act(.Push, ["git", "push", "--force-with-lease=refs/heads/${t.branch}:$seen", t.remote, spec])], "Pushed to $name")
+        return .None
+    }
+    let foreign = std.num.parse_u64(a.read(["rev-list", "--count", "--cherry-pick", "--right-only", "HEAD...$seen"])) ?? a.repo.to_pull
+    // A commit with the same changes as one here is still someone else's version of the branch.
+    foreign = std.num.max<u64>(foreign, r.theirs)
+    let text = if foreign > 0 { "OVERWRITE $name? ${commits(foreign)} there would be lost" } else { "Force push $name? It only has older versions of these commits" }
+    a.ask(text, [act(.Push, ["git", "push", "--force-with-lease=refs/heads/${t.branch}:$seen", t.remote, spec])], "Pushed to $name")
+    .None
+}
+
+/// Chooses another branch to push to: the selected commit, or else the whole branch.
+pub fn App.ask_target(mut a: App) needs { std.sys.Process } {
+    if a.repo.operation != .None { a.complain("Finish the ${a.repo.operation} first: press m"); return }
+    if a.selected() is .Some(.Commit(i)) {
+        let hash = a.repo.commits[i].hash.clone()
+        a.mode = .Menu {
+            title: "Push ${a.repo.commits[i].short()} ${a.repo.commits[i].subject}",
+            choices: [
+                choice('o', "only this commit, on top of another branch"), choice('u', "this commit and everything under it"),
+                choice('b', "the whole branch"), choice('f', "the whole branch, to my fork"),
+            ],
+            menu: .PushCommit(hash),
+        }
+        return
+    }
+    a.pick_target("", false)
+}
+
+priv fn App.remote_branches(a: App) -> Vec<hotfoot.pick.Item> needs { std.sys.Process } {
+    let items: Vec<hotfoot.pick.Item> = []
+    for line in a.read(["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)%09%(symref)%09%(committerdate:relative)", "refs/remotes"]).split("\n") {
+        let f = line.split("\t")
+        if f.len() == 3 && f[1].len() == 0 { items.push(hotfoot.pick.Item { value: f[0].clone(), detail: f[2].clone() }) }
+    }
+    items
+}
+
+/// Asks where a branch that follows nothing goes, with its own name filled in.
+priv fn App.pick_first(mut a: App, name: str) needs { std.sys.Process } {
+    let others = a.remote_branches()
+    let known = others.find_index({ i => i.value == name }) is .Some(_)
+    let items: Vec<hotfoot.pick.Item> = [hotfoot.pick.Item { value: name.clone(), detail: if known { "" } else { "new remote branch" } }]
+    for i in others { if i.value != name { items.push(i.clone()) } }
+    items.push(fork_item())
+    let picker = hotfoot.pick.Picker { title: "Push to", items, input: hotfoot.input.Input.of(name), otherwise: "new remote branch" }
+    // The name itself, and not a longer one that holds it.
+    if picker.new_name() is .Some(_) { picker.cursor = picker.shown().len() }
+    a.mode = .Pick { picker, picking: .FirstPush }
+}
+
+priv fn App.push_first(mut a: App, name: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    a.push_to(name, "", false)
+    let (remote, branch) = split_target(name, a.read(["remote"]).split("\n"), a.push_remote())
+    let taken = a.read(["rev-parse", "--verify", "--quiet", "refs/remotes/$remote/$branch"]).len() > 0
+    if taken || !(a.mode is .Confirm { .. }) { return .None }
+    let .Confirm { question, .. } = std.mem.replace(mut a.mode, .Browse) else { return .None }
+    if question is .Run { steps, done } { a.begin(steps, done) } else { .None }
+}
+
+priv fn App.pick_target(mut a: App, commit: str, alone: bool) needs { std.sys.Process } {
+    let items = a.remote_branches()
+    if commit.len() == 0 { items.push(fork_item()) }
+    let what = if commit.len() == 0 { a.repo.branch.clone() } else if alone { "only ${commit[0..7]}" } else { "up to ${commit[0..7]}" }
+    a.mode = .Pick {
+        picker: hotfoot.pick.Picker { title: "Push $what to", items, otherwise: "new remote branch" },
+        picking: .Push { commit: commit.clone(), alone },
+    }
+}
+
+/// Splits `origin/feat/x` at the remote. A name without a known remote goes to `fallback`.
+pub fn split_target(name: str, remotes: Vec<str>, fallback: str) -> (str, str) {
+    for r in remotes {
+        if r.len() > 0 && name.starts_with("$r/") { return (r.clone(), name[r.len() + 1..].clone()) }
+    }
+    (fallback.clone(), name.clone())
+}
+
+priv fn App.push_to(mut a: App, name: str, commit: str, alone: bool) needs { std.sys.Process, std.sys.Fs } {
+    let (remote, branch) = split_target(name, a.read(["remote"]).split("\n"), a.push_remote())
+    if remote.len() == 0 { a.complain("This repository has no remote"); return }
+    if hotfoot.repo.attempt(a.repo.root, ["check-ref-format", "--branch", "$branch"]) is .Some(_) { a.complain("$branch isn't a valid branch name"); return }
+    let to = "$remote/$branch"
+    if alone { a.copy_onto(commit, remote, branch); return }
+    let what = if commit.len() == 0 { "HEAD" } else { commit.clone() }
+    let title = if commit.len() == 0 { a.repo.branch.clone() } else { "everything up to ${commit[0..7]}" }
+    let text = "Push $title to $to?"
+    let argv: Vec<str> = ["git", "push"]
+    let there = a.read(["rev-parse", "--verify", "--quiet", "refs/remotes/$to"])
+    if there.len() > 0 {
+        if there == a.read(["rev-parse", "$what"]) { a.say("$to is there already"); return }
+        if hotfoot.repo.attempt(a.repo.root, ["merge-base", "--is-ancestor", "$there", "$what"]) is .Some(_) {
+            text = a.overwriting(Over { title, what: what.clone(), to: to.clone(), there: there.clone() })
+            argv.push("--force-with-lease=refs/heads/$branch:$there")
+        }
+    }
+    if commit.len() == 0 && !a.target().tracked && to != a.repo.trunk { argv.push("--set-upstream") }
+    argv.push(remote)
+    argv.push("$what:refs/heads/$branch")
+    a.ask(text, [act(.Push, argv)], "Pushed to $to")
+}
+
+/// A push that takes commits from a remote branch.
+priv struct Over {
+    /// What to call `what`, a commit or `HEAD`.
+    title: str
+    what: str
+    /// The remote branch, and its last commit.
+    to: str
+    there: str
+}
+
+/// The question before a push that takes commits from a remote branch.
+/// A commit there has a version here if one has the same changes, or the same author, date and subject.
+priv fn App.overwriting(a: App, o: Over) -> str needs { std.sys.Process } {
+    let here: Set<str> = Set.new()
+    for line in a.read(["log", "--format=%ae %at %s", "${o.there}..${o.what}"]).split("\n") { let _ = here.insert(line.clone()) }
+    let all: u64 = 0
+    let lost: Vec<str> = []
+    for line in a.read(["log", "--cherry-mark", "--right-only", "--format=%m%x01%ae %at %s%x01%s", "${o.what}...${o.there}"]).split("\n") {
+        let f = line.splitn("\u{1}", 3)
+        if f.len() != 3 { continue }
+        all += 1
+        if f[0] != "=" && !here.contains(f[1]) { lost.push(f[2].clone()) }
+    }
+    let main = if o.to == a.repo.trunk { " That is the main branch." } else { "" }
+    if lost.len() == 0 { return "Force push ${o.title} to ${o.to}? It only has other versions of these commits.$main" }
+    let which = if lost.len() == 1 { "${named(lost[0])} would be gone from it" } else { "${lost.len()} commits would be gone from it, the last of them ${named(lost[0])}" }
+    "OVERWRITE ${o.to} with ${o.title}? $which.$main"
+}
+
+/// Puts one commit on top of a remote branch, or of main for a new branch, without checking
+/// anything out: git merges the trees, and the commit made from the result is pushed.
+priv fn App.copy_onto(mut a: App, commit: str, remote: str, branch: str) needs { std.sys.Process, std.sys.Fs } {
+    let there = a.read(["rev-parse", "--verify", "--quiet", "refs/remotes/$remote/$branch"])
+    let onto = if there.len() > 0 { there } else { a.read(["rev-parse", "--verify", "--quiet", "${a.repo.trunk}"]) }
+    let parents = a.read(["show", "-s", "--format=%P", "$commit"])
+    if onto.len() == 0 { a.complain("There is no main branch to put it on"); return }
+    if parents.len() == 0 || parents.contains(" ") { a.complain("A merge or a first commit can't be pushed alone"); return }
+    let merged = a.read(["merge-tree", "--write-tree", "--no-messages", "--name-only", "--merge-base=$parents", "$onto", "$commit"]).split("\n")
+    let place = if there.len() > 0 { "$remote/$branch" } else { a.repo.trunk.clone() }
+    if merged.len() > 1 { a.complain("It conflicts with $place in ${merged[1]}"); return }
+    if merged[0].len() < 40 { a.complain("git could not apply it to $place"); return }
+    if merged[0] == a.read(["rev-parse", "$onto^{tree}"]) { a.say("$place already has this change"); return }
+
+    let .Some(argv) = a.same_commit(merged[0], [onto], commit) else { return }
+    let kind = if there.len() > 0 { "" } else { " (new, from ${a.repo.trunk})" }
+    a.ask("Push only ${commit[0..7]} to $remote/$branch$kind?", [
+        Step { task: .PickOnto, argv, capture: "{commit}" },
+        act(.Push, ["git", "push", "$remote", "{commit}:refs/heads/$branch"]),
+    ], "Pushed to $remote/$branch")
+}
+
+// Fork
+
+// Rewriting commits
+
+/// Where the commit `hash` is in the list, when it can be rewritten along with `under` more below it.
+pub fn App.rewritable(mut a: App, hash: str, under: u64) -> Option<u64> {
+    let .Some(i) = a.repo.commits.find_index({ c => c.hash == hash }) else { return .None }
+    let last = i + under
+    if last >= a.repo.commits.len() || !a.repo.commits[last].ahead {
+        a.complain(if under > 0 && a.repo.commits[i].ahead { "There is no commit of this branch under it" } else { "Only commits on this branch can be rewritten" })
+        return .None
+    }
+    for k in 0..last + 1 {
+        if a.repo.commits[k].parents > 1 { a.complain("There is a merge above it, so use git rebase by hand"); return .None }
+    }
+    .Some(i)
+}
+
+pub fn App.ask_rewrite(mut a: App) {
+    if !a.on_branch() { return }
+    let .Some(.Commit(i)) = a.selected() else { a.complain("Select a commit first"); return }
+    let c = a.repo.commits[i].clone()
+    if a.rewritable(c.hash, 0) is .None { return }
+    let choices: Vec<hotfoot.pick.Choice> = [
+        choice('r', "reword the subject"), choice('e', "edit the whole message in ${hotfoot.editor.name(a.editor())}"), choice('o', "change the author"),
+        choice('f', "fold into the commit under it"), choice('d', "drop"), choice('u', "uncommit, and keep the changes staged"),
+        choice('k', "move it up, or further"), choice('j', "move it down, or further"),
+        choice('b', "move it to another branch"), choice('c', "copy it to another branch"),
+    ]
+    if i > 0 { choices.push(choice('O', "change the author of it and those above")) }
+    if has_staged(a) { choices.push(choice('a', "add what is staged to it")) }
+    a.mode = .Menu { title: "${c.short()} ${c.subject}${if c.pushed() { " (pushed)" } else { "" }}", choices, menu: .Rewrite(c.hash) }
+}
+
+pub fn App.ask_drop(mut a: App) needs { std.sys.Process } {
+    if !a.on_branch() { return }
+    let .Some(.Commit(i)) = a.selected() else { return }
+    let hash = a.repo.commits[i].hash.clone()
+    if a.rewritable(hash, 0) is .None { return }
+    let .Some(s) = a.rebase(hash, .Drop, 0, "") else { return }
+    a.foresee([hash])
+    a.ask("Drop ${a.repo.commits[i].short()} ${a.repo.commits[i].subject}?", [s], "Dropped ${named(a.repo.commits[i].subject)}")
+}
+
+/// The rebase that makes `change` to one commit, with hotfoot as git's sequence editor.
+pub fn App.rebase(mut a: App, hash: str, change: hotfoot.todo.Change, under: u64, message: str) -> Option<Step> needs { std.sys.Process } {
+    let .Some(i) = a.rewritable(hash, under) else { return .None }
+    let program = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => { a.complain("Could not find hotfoot itself"); return .None } }
+    let editor = "${hotfoot.todo.quote(program)} edit-todo ${change.word()} $hash ${hotfoot.todo.quote(message)}"
+    let last = a.repo.commits[i + under].clone()
+    .Some(act(.Rebase, [
+        "git", "-c", "sequence.editor=$editor", "-c", "core.editor=true", "-c", "rebase.abbreviateCommands=false",
+        "rebase", "--interactive", "--no-autosquash", "--autostash", "--update-refs",
+        if last.parents == 0 { "--root" } else { "${last.hash}^" },
+    ]))
+}
+
+priv fn App.rewrite(mut a: App, hash: str, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Some(i) = a.repo.commits.find_index({ c => c.hash == hash }) else { return .None }
+    match key {
+        'r' => { a.ask_reword(); .None }
+        'e' => a.edit_message(hash),
+        'o' | 'O' => { a.ask_author(hash, key == 'O'); .None }
+        'f' => a.fold_commit(i),
+        'd' => { a.ask_drop(); .None }
+        'u' => a.ask_uncommit(),
+        'k' | 'j' => { a.carry(if key == 'j' { 1 } else { -1 }); .None }
+        'b' | 'c' => { a.ask_transfer(hash, key == 'c'); .None }
+        'a' => a.add_staged(),
+        _ => .None,
+    }
+}
+
+// Branches and stacks
+
+/// Lists the branches to switch to, and has the pull requests fetched to add to them.
+pub fn App.ask_branch(mut a: App) -> Effect needs { std.sys.Process } {
+    if a.repo.operation != .None { a.complain("Finish the ${a.repo.operation} first: press m"); return .None }
+    let items: Vec<hotfoot.pick.Item> = []
+    for line in a.read(["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)%09%(worktreepath)%09%(committerdate:relative)", "refs/heads"]).split("\n") {
+        let f = line.split("\t")
+        if f.len() != 3 || f[0] == a.repo.branch { continue }
+        items.push(hotfoot.pick.Item { value: f[0].clone(), detail: if f[1].len() > 0 { "in ${short_place(f[1])}" } else { f[2].clone() } })
+    }
+    if a.repo.branch != "(detached)" { items.push(hotfoot.pick.Item { value: a.repo.branch.clone(), detail: "you are here" }) }
+    for p in a.pulls { items.push(p.clone()) }
+    a.mode = .Pick { picker: hotfoot.pick.Picker { title: "Switch to", items, otherwise: "new branch from here" }, picking: .Switch }
+    if a.repo.trunk.len() > 0 { App.wants_list() } else { .None }
+}
+
+/// The last two directories of a path, which is where worktrees differ.
+pub fn short_place(path: str) -> str {
+    let last = path.rfind("/") ?? return path.clone()
+    let before = path[0..last].rfind("/") ?? return path.clone()
+    path[before + 1..].clone()
+}
+
+/// Switches to a branch, or to the worktree that has it checked out.
+/// Goes back to the branch that was checked out before this one.
+pub fn App.previous_branch(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if a.repo.operation != .None { a.complain("Finish the ${a.repo.operation} first: press m"); return .None }
+    let name = a.read(["rev-parse", "--verify", "--quiet", "--symbolic-full-name", "@{-1}"])
+    if !name.starts_with("refs/heads/") { a.say("There is no earlier branch to go back to"); return .None }
+    a.switch_to(name[11..], false)
+}
+
+pub fn App.switch_to(mut a: App, name: str, create: bool) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if number_of(name) is .Some(n) { return a.checkout(n) }
+    if create && (name.starts_with("-") || hotfoot.repo.attempt(a.repo.root, ["check-ref-format", "--branch", "$name"]) is .Some(_)) {
+        a.complain("$name isn't a valid branch name")
+        return .None
+    }
+    if !create {
+        let place = a.read(["for-each-ref", "--format=%(worktreepath)", "refs/heads/$name"])
+        if place.len() > 0 && place != a.repo.root { return .Go(place) }
+    }
+    let args: Vec<str> = ["switch"]
+    if create { args.push("--create"); args.push(name.clone()); args.push("--no-track") } else { args.push("--"); args.push(name.clone()) }
+    if a.git(args) {
+        a.refresh()
+        a.say("On $name")
+    }
+    .None
+}
+
+pub fn App.ask_stack(mut a: App) {
+    if !a.on_branch() { return }
+    let .Some(s) = a.repo.stack else {
+        if a.repo.branch == hotfoot.repo.local_name(a.repo.trunk) { a.complain("Switch to a branch first: press b"); return }
+        a.offer_stack(a.layers())
+        return
+    }
+    a.mode = .Menu {
+        title: "Stack of ${s.branches.len()} on ${s.trunk.branch}",
+        choices: [
+            choice('n', "new branch on top"), choice('r', "restack every branch on ${s.trunk.branch}"),
+            choice('p', "push every branch"), choice('y', "sync: fetch, restack, push and update pull requests"),
+            choice('o', "open pull requests"),
+        ],
+        menu: .Stack,
+    }
+}
+
+/// The branches that a stack can be made of, from the bottom, with one at each commit chosen to begin
+/// with: the local ones under this one, and remote ones that have no local branch.
+pub fn App.layers(a: App) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let taken: Set<str> = Set.new()
+    let i = a.repo.commits.len()
+    while i > 0 {
+        i -= 1
+        let first = true
+        for u in a.repo.under { if u.at == i { out.push((u.branch.clone(), first)); first = false } }
+        for r in a.repo.on_remote {
+            let name = hotfoot.repo.local_name(r.name)
+            if r.at != i || r.local || name == a.repo.branch || !taken.insert(name) { continue }
+            out.push((r.name.clone(), first))
+            first = false
+        }
+    }
+    out
+}
+
+/// The remote branch `name`, when it ends at a commit of this branch.
+priv fn App.on_remote(a: App, name: str) -> Option<hotfoot.repo.Afar> {
+    let i = a.repo.on_remote.find_index({ r => r.name == name })?
+    .Some(a.repo.on_remote[i].clone())
+}
+
+/// The chosen remote branch that has all of this branch, and so takes its place at the top.
+priv fn App.topmost(a: App, layers: Vec<(str, bool)>) -> str {
+    for (name, on) in layers { if on && a.on_remote(name) is .Some(r) && r.at == 0 { return hotfoot.repo.local_name(name) } }
+    ""
+}
+
+/// Shows the menu that starts a stack. `layers` are the branches under this one, from the bottom.
+priv fn App.offer_stack(mut a: App, layers: Vec<(str, bool)>) {
+    let choices: Vec<hotfoot.pick.Choice> = []
+    let count: u64 = 1
+    for k in 0..layers.len() {
+        let (name, on) = layers[k].clone()
+        if on { count += 1 }
+        if k < 9 { choices.push(choice('1' + k.to_u8(), "${if on { "\u{2713}" } else { " " }} $name")) }
+    }
+    let top = a.topmost(layers)
+    choices.push(choice('i', if top.len() > 0 { "start a stack of these, and go on in $top" } else if count == 1 { "start a stack with only this branch" } else { "start a stack of these, with ${a.repo.branch} on top" }))
+    if a.pull_request is .Some(p) { choices.push(choice('c', "get the stack of pull request #${p.number} from GitHub")) }
+    let title = if layers.len() > 0 { "Stack on ${hotfoot.repo.local_name(a.repo.trunk)}, from the bottom" } else { "Stack" }
+    a.mode = .Menu { title, choices, menu: .NewStack(layers.clone()) }
+}
+
+priv fn App.new_stack(mut a: App, layers: Vec<(str, bool)>, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if key >= '1' && key <= '9' {
+        let k = (key - '1').to_u64()
+        let next = layers.clone()
+        next[k] = (layers[k].0.clone(), !layers[k].1)
+        a.offer_stack(next)
+        return .None
+    }
+    if key != 'i' { return a.stack_action(key) }
+    let steps: Vec<Step> = []
+    let argv: Vec<str> = ["gh", "stack", "init"]
+    for (name, on) in layers {
+        if !on { continue }
+        // gh makes a branch that isn't here from main, whatever the remote one of that name has.
+        let local = if a.on_remote(name) is .Some(_) { hotfoot.repo.local_name(name) } else { name.clone() }
+        if local != name { steps.push(act(.Stack, ["git", "branch", "--track", local.clone(), name.clone()])) }
+        argv.push(local)
+    }
+    let top = a.topmost(layers)
+    if top.len() == 0 { argv.push(a.repo.branch.clone()) }
+    steps.push(act(.Stack, argv))
+    a.begin(steps, if top.len() > 0 { "Started a stack, now on $top" } else { "Started a stack" })
+}
+
+priv fn App.stack_action(mut a: App, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    match key {
+        'c' => if a.pull_request is .Some(p) { return a.begin([act(.Stack, ["gh", "stack", "checkout", "${p.number}"])], "Got the stack") },
+        'n' => a.mode = .Ask { label: "New branch on top", input: hotfoot.input.Input {}, purpose: .StackBranch },
+        'r' => a.ask_update(),
+        'p' => a.ask("Push every branch of this stack? Rewritten ones are force pushed", [act(.Stack, ["gh", "stack", "push"])], "Pushed the stack"),
+        'y' => a.ask("Fetch, restack, force push and update every pull request of this stack?", [act(.Stack, ["gh", "stack", "sync"])], "Synced the stack"),
+        'o' => return .Shell { label: "gh stack submit", argv: ["gh", "stack", "submit"] },
+        _ => (),
+    }
+    .None
+}
+
+pub fn App.grow_stack(mut a: App, name: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    a.begin([act(.Stack, ["gh", "stack", "add", "$name"])], "On $name")
+}
+
+// A rebase or merge that has stopped
+
+pub fn App.ask_progress(mut a: App) {
+    if a.repo.operation == .None { a.say("Nothing is in progress"); return }
+    let name = match a.repo.operation { .Rebase => "rebase", .Merge => "merge", .CherryPick => "cherry-pick", .None => "" }
+    let choices: Vec<hotfoot.pick.Choice> = [choice('c', "continue"), choice('a', "abort, and go back to before the $name")]
+    if a.repo.operation != .Merge && !a.repo.stacking { choices.push(choice('s', "skip this commit")) }
+    a.mode = .Menu { title: "A $name is in progress", choices, menu: .Progress }
+}
+
+priv fn App.progress(mut a: App, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let flag = match key { 'c' => "--continue", 'a' => "--abort", 's' => "--skip", _ => return .None }
+    let done = match key { 'c' => "Done", 'a' => "Back to before", _ => "Skipped" }
+    if key == 'c' {
+        for f in a.repo.files { if f.area == .Conflicted { a.complain("${f.path} is still conflicted: fix it, then stage it"); return .None } }
+    }
+    if a.repo.stacking { return a.begin([act(.Stack, ["gh", "stack", "rebase", flag])], done) }
+    let verb = match a.repo.operation { .Rebase => "rebase", .Merge => "merge", .CherryPick => "cherry-pick", .None => return .None }
+    a.begin([act(.Rebase, ["git", "-c", "core.editor=true", verb, flag])], done)
+}
+
+// Menus and lists
+
+pub fn App.menu_key(mut a: App, code: u32) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Menu { choices, menu, .. } = std.mem.replace(mut a.mode, .Browse) else { return .None }
+    let key: u8 = 0
+    for c in choices { if c.key.to_u32() == code { key = c.key } }
+    if code == terminal.KEY_ENTER { key = usual(choices, menu) ?? 0 }
+    if key == 0 { return .None }
+    match menu {
+        .Rewrite(hash) => a.rewrite(hash, key),
+        .Stack => a.stack_action(key),
+        .Merge => a.merge_action(key),
+        .Fork => a.fork_action(key),
+        .Pull => a.pull_action(key),
+        .NewStack(layers) => a.new_stack(layers, key),
+        .Progress => a.progress(key),
+        .Split(hash) => a.split_action(hash, key),
+        .Stash(i) => a.stash_action(i, key),
+        .PushCommit(hash) => {
+            if key == 'f' { return a.ask_fork() }
+            a.pick_target(if key == 'b' { "" } else { hash.clone() }, key == 'o')
+            .None
+        }
+    }
+}
+
+pub fn App.pick_key(mut a: App, code: u32, mods: u8) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Pick { picker, picking } = std.mem.replace(mut a.mode, .Browse) else { return .None }
+    match picker.key(code, mods) {
+        .Open => { a.mode = .Pick { picker, picking }; .None }
+        .Cancel => .None,
+        .Chosen { value, listed } => a.chose(picking, value, listed),
+    }
+}
+
+/// Does what `picking` was for. `listed` is false for a name that was typed.
+pub fn App.chose(mut a: App, picking: Picking, value: str, listed: bool) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if value == FORK && picking is .FirstPush | .Push { .. } { return a.ask_fork() }
+    match picking {
+        .Switch => a.switch_to(value, !listed),
+        .FirstPush => a.push_first(value),
+        .Author { hash, all } => a.set_author(hash, value, all),
+        .Transfer { hash, keep } => a.transfer(hash, value, keep),
+        .Push { commit, alone } => { a.push_to(value, commit, alone); .None }
+    }
+}

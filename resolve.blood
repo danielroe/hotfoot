@@ -1,0 +1,82 @@
+/// Resolving conflicts in the diff pane, by taking one side or both.
+namespace hotfoot.app
+
+/// Shows the conflicts of a file in place of its diff, if it has any that can be told apart.
+pub fn App.show_clashes(mut a: App, i: u64) needs { std.sys.Process, std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${a.repo.root}/${a.repo.files[i].path}") ?? return
+    let all = hotfoot.diff.clashes(text.split("\n"))
+    if all.len() == 0 { return }
+    let names: Vec<(str, str)> = []
+    let onto = if a.repo.operation == .Rebase { a.onto_name() } else { "" }
+    for c in all { names.push(a.side_names(c, onto)) }
+    a.diff = hotfoot.diff.lay_out(text, a.repo.files[i].path, names)
+    a.clash_text = text
+}
+
+/// What a rebase puts this branch on.
+priv fn App.onto_name(a: App) -> str needs { std.sys.Process, std.sys.Fs } {
+    let onto = (std.sys.Fs.read_text("${a.repo.git_dir}/rebase-merge/onto") ?? "").trim().clone()
+    if onto.len() > 0 {
+        let names = a.read(["for-each-ref", "--points-at", onto, "--format=%(refname:lstrip=2)", "refs/remotes", "refs/heads"]).split("\n")
+        if names.contains(a.repo.base) { return a.repo.base.clone() }
+        for n in names { if n.len() > 0 && n != a.repo.branch && !n.ends_with("/HEAD") { return n.clone() } }
+    }
+    if a.repo.commits.len() > 0 { "before it: ${a.repo.commits[0].subject}" } else { "before it" }
+}
+
+/// What to call the sides of a conflict. git calls them `HEAD` and a hash, or `ours` and `theirs`,
+/// which are the other way around in a rebase.
+priv fn App.side_names(a: App, c: hotfoot.diff.Clash, onto: str) -> (str, str) needs { std.sys.Process } {
+    match a.repo.operation {
+        .Rebase => {
+            let subject = subject_in(c.second)
+            if subject.len() == 0 { subject = a.read(["show", "-s", "--format=%s", "REBASE_HEAD"]) }
+            (onto.clone(), if subject.len() > 0 { "yours: $subject" } else { "yours" })
+        }
+        .Merge => ("yours: ${a.repo.branch}", c.second.clone()),
+        .CherryPick => {
+            let subject = subject_in(c.second)
+            ("yours: ${a.repo.branch}", if subject.len() > 0 { subject } else { c.second.clone() })
+        }
+        .None => if c.second == "Stashed changes" { ("before the stash", "the stash") } else { (c.first.clone(), c.second.clone()) },
+    }
+}
+
+/// The subject in `0123abc (the subject)`.
+pub fn subject_in(label: str) -> str {
+    let open = label.find(" (") ?? return ""
+    if label.ends_with(")") { label[open + 2..label.len() - 1].clone() } else { "" }
+}
+
+/// Takes the sides that are picked, or stages the file once nothing is left to choose.
+pub fn App.take_sides(mut a: App, i: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if a.clash_text.len() == 0 { a.toggle_file(); return }
+    let rows = a.picked()
+    let chosen: Vec<hotfoot.diff.Side> = []
+    let name = ""
+    for k in 0..rows.len() {
+        let .Some(side) = a.diff.rows[k].side else { continue }
+        if !rows[k] || chosen.contains(side) { continue }
+        chosen.push(side)
+        if a.diff.rows[k].kind == .Side { name = a.diff.rows[k].text.clone() }
+    }
+    if chosen.len() == 0 { a.complain("Move to the side you want: n goes to the next one"); return }
+    let path = a.repo.files[i].path.clone()
+    let now = std.sys.Fs.read_text("${a.repo.root}/$path") ?? ""
+    if now != a.clash_text { a.refresh(); a.complain("The file changed underneath, so nothing was written"); return }
+    let settled = hotfoot.diff.settle(now, chosen)
+    if (try std.sys.write_text("${a.repo.root}/$path", settled)) is .Err(e) { a.complain("Could not write the file: ${e.kind}"); return }
+    let at = a.diff_cursor
+    a.refresh()
+    a.diff_cursor = a.diff.near(std.num.min<u64>(at, std.u64.saturating_sub(a.diff.rows.len(), 1)))
+    let left = hotfoot.diff.clashes(settled.split("\n")).len()
+    let took = if chosen.len() == 1 { "Took \"$name\"" } else { "Took ${chosen.len()} sides" }
+    a.say(if left == 0 { "$took. That was the last in $path: space stages it" } else { "$took, ${counted(left, "conflict", "left")}" })
+}
+
+/// How many files still have conflicts.
+pub fn App.clashing(a: App) -> u64 {
+    let n: u64 = 0
+    for f in a.repo.files { if f.area == .Conflicted { n += 1 } }
+    n
+}

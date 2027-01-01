@@ -1,0 +1,49 @@
+namespace hotfoot.theme_tests
+
+test "theme resolves configured dark, light and ansi, and falls back to ansi without truecolor" {
+    assert hotfoot.theme.resolve("", .Truecolor) == .Dark
+    assert hotfoot.theme.resolve("light", .Truecolor) == .Light
+    assert hotfoot.theme.resolve("ANSI", .Truecolor) == .Ansi
+    assert hotfoot.theme.resolve("dark", .C16) == .Ansi
+    assert hotfoot.theme.resolve("light", .C256) == .Ansi
+    assert hotfoot.theme.resolve("light", .Mono) == .Ansi
+}
+
+test "light and ansi palettes produce distinct backgrounds and non-RGB fallback" {
+    let dark = hotfoot.theme.palette(.Dark)
+    let light = hotfoot.theme.palette(.Light)
+    let ansi = hotfoot.theme.palette(.Ansi)
+    assert dark.bg != light.bg
+    assert ansi.bg == terminal.Color.Default
+    assert ansi.green is terminal.Color.Ansi { .. }
+    assert light.bg is terminal.Color.Rgb { .. }
+}
+
+test "configured light theme and terminal colour depth reach rendered cells" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        assert hotfoot.repo.attempt(a.repo.root, ["config", "hotfoot.theme", "light"]) is .None
+        a.refresh()
+        a.color_depth = .Truecolor
+        let g = terminal.new_grid(100, 30)
+        hotfoot.view.paint_both(mut g, mut a, .Changes)
+        let light = hotfoot.theme.palette(.Light)
+        assert terminal.cell_style(g, 0, 28).bg == light.bg
+        assert terminal.cell_style(g, hotfoot.view.split_at(100), 28).fg == light.border
+        for pane in [hotfoot.app.Pane.Changes, .Diff] {
+            hotfoot.view.paint_pane(mut g, mut a, pane, true)
+            assert terminal.cell_style(g, 99, 28).bg == light.bg
+        }
+        a.color_depth = .C16
+        hotfoot.view.paint_both(mut g, mut a, .Changes)
+        for y in 0..30u64 {
+            for x in 0..100u64 {
+                let style = terminal.cell_style(g, x, y)
+                assert !(style.fg is terminal.Color.Rgb { .. })
+                assert !(style.bg is terminal.Color.Rgb { .. })
+            }
+        }
+    }
+}

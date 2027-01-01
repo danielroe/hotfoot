@@ -1,0 +1,101 @@
+/// Changing what a commit says and who wrote it, without changing its files.
+namespace hotfoot.app
+
+/// The selected commit, when it can be rewritten.
+pub fn App.chosen_commit(mut a: App) -> Option<str> {
+    if !a.on_branch() { return .None }
+    let .Some(.Commit(i)) = a.selected() else { a.complain("Select a commit first"); return .None }
+    let hash = a.repo.commits[i].hash.clone()
+    if a.rewritable(hash, 0) is .None { .None } else { .Some(hash) }
+}
+
+pub fn App.ask_reword(mut a: App) needs { std.sys.Fs } {
+    let .Some(hash) = a.chosen_commit() else { return }
+    let .Some(i) = a.repo.commits.find_index({ c => c.hash == hash }) else { return }
+    a.mode = .Ask { label: if a.repo.commits[i].pushed() { "New subject (pushed)" } else { "New subject" }, input: hotfoot.input.Input.of(a.draft(.Reword(hash.clone()), a.repo.commits[i].subject)), purpose: .Reword(hash) }
+}
+
+/// Moves the other branches that are at `hash`, the last commit, to what it is amended to.
+priv fn App.follow(a: App, hash: str) -> Vec<Step> needs { std.sys.Process } {
+    let out: Vec<Step> = []
+    for line in a.read(["for-each-ref", "--format=%(refname)", "--points-at", "$hash", "refs/heads"]).split("\n") {
+        if line.len() > 0 && line != "refs/heads/${a.repo.branch}" { out.push(act(.Amend, ["git", "update-ref", "$line", "HEAD", "$hash"])) }
+    }
+    out
+}
+
+/// Amends the last commit without what is staged, which stays staged.
+priv fn App.amend_only(mut a: App, hash: str, rest: Vec<str>, done: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let argv: Vec<str> = ["git", "commit", "--amend", "--only", "--allow-empty"]
+    for w in rest { argv.push(w.clone()) }
+    let steps: Vec<Step> = [act(.Amend, argv)]
+    steps.append_move(a.follow(hash))
+    a.begin(steps, done)
+}
+
+/// Gives a commit a new subject and keeps the rest of its message.
+pub fn App.reword(mut a: App, hash: str, subject: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let old = a.read(["show", "-s", "--format=%B", "$hash"])
+    let line = old.find("\n") ?? old.len()
+    let message = a.temp_path("message")
+    if (try std.sys.write_text(message, "$subject${old[line..]}\n")) is .Err(e) { a.complain("Could not write the message: ${e.kind}"); return .None }
+    a.note_temp(message)
+    let .Some(i) = a.rewritable(hash, 0) else { return .None }
+    if i == 0 { return a.amend_only(hash, ["--file=$message"], "Reworded") }
+    let .Some(s) = a.rebase(hash, .Reword, 0, message) else { return .None }
+    a.begin([s], "Reworded")
+}
+
+/// Opens the whole message of a commit in the editor. git takes it from there when that closes.
+pub fn App.edit_message(mut a: App, hash: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if a.busy is .Some(t) { a.complain("Wait for the ${t.name()} to finish"); return .None }
+    let .Some(i) = a.rewritable(hash, 0) else { return .None }
+    let editor = "core.editor=${a.editor()}"
+    let argv: Vec<str> = ["git", "-c", "$editor", "commit", "--amend", "--only", "--allow-empty"]
+    if i > 0 || a.follow(hash).len() > 0 {
+        let .Some(s) = a.rebase(hash, .Open, 0, "") else { return .None }
+        argv = s.argv.clone()
+        for k in 0..argv.len() { if argv[k] == "core.editor=true" { argv[k] = editor.clone() } }
+    }
+    a.remember([act(.Amend, argv)], "Reworded")
+    if a.before is .Some(b) { a.before = .Some(Before { label: b.label.clone(), soft: b.soft, branches: b.branches.clone(), editing: true }) }
+    .Shell { label: "commit message", argv }
+}
+
+// Authors
+
+/// Asks who wrote a commit, or it and every commit above it.
+pub fn App.ask_author(mut a: App, hash: str, all: bool) needs { std.sys.Process } {
+    let now = a.read(["show", "-s", "--format=%an <%ae>", "$hash"])
+    // The name and address, then a time.
+    let ident = a.read(["var", "GIT_AUTHOR_IDENT"])
+    let end = ident.find(">") ?? 0
+    let me = if end > 0 { ident[0..end + 1].clone() } else { "" }
+    let names: Vec<str> = []
+    if is_author(me) { names.push(me.clone()) }
+    for who in a.read(["log", "-n", "1000", "--format=%an <%ae>"]).split("\n") {
+        if is_author(who) && names.find_index({ n => n == who }) is .None { names.push(who.clone()) }
+    }
+    let items: Vec<hotfoot.pick.Item> = []
+    for n in names { items.push(hotfoot.pick.Item { value: n.clone(), detail: if n == now { "its author now" } else if n == me { "you" } else { "" } }) }
+    let what = if all { "it and those above" } else { hash[0..7].clone() }
+    a.mode = .Pick {
+        picker: hotfoot.pick.Picker { title: "Author of $what", items, otherwise: "someone new", spaced: true },
+        picking: .Author { hash: hash.clone(), all },
+    }
+}
+
+/// Whether `who` has the form `Name <address>`.
+pub fn is_author(who: str) -> bool {
+    let open = who.find(" <") ?? return false
+    open > 0 && who.ends_with(">") && who.len() > open + 3 && !who[open + 2..who.len() - 1].contains("<") && !who.contains("\n")
+}
+
+pub fn App.set_author(mut a: App, hash: str, who: str, all: bool) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if !is_author(who) { a.complain("Write the author as Name <address>"); return .None }
+    let .Some(i) = a.rewritable(hash, 0) else { return .None }
+    let done = "Author is now $who"
+    if i == 0 { return a.amend_only(hash, ["--no-edit", "--no-verify", "--author=$who"], done) }
+    let .Some(s) = a.rebase(hash, if all { .Authors } else { .Author }, 0, who) else { return .None }
+    a.begin([s], done)
+}

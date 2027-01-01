@@ -1,0 +1,53 @@
+/// Which editor opens files and commit messages, chosen as git does.
+namespace hotfoot.editor
+
+/// What the environment says, read once when hotfoot starts.
+pub struct Wanted {
+    /// `GIT_EDITOR`, which wins over git's `core.editor`.
+    pub git: str = ""
+    /// `VISUAL`, or else `EDITOR`.
+    pub user: str = ""
+    /// Helix if it is on the path, or else vi.
+    pub fallback: str = "vi"
+}
+
+pub fn wanted() -> Wanted needs { std.sys.Env, std.sys.Fs } {
+    let visual = (std.sys.Env.var("VISUAL") ?? "").trim().clone()
+    let w = Wanted {
+        git: (std.sys.Env.var("GIT_EDITOR") ?? "").trim().clone(),
+        user: if visual.len() > 0 { visual } else { (std.sys.Env.var("EDITOR") ?? "").trim().clone() },
+    }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir.len() > 0 && (std.sys.Fs.exists("$dir/hx") ?? false) { w.fallback = "hx"; break }
+    }
+    w
+}
+
+/// The editor's command. `configured` is git's `core.editor`.
+pub fn Wanted.choose(w: Wanted, configured: str) -> str {
+    if w.git.len() > 0 { return w.git.clone() }
+    if configured.len() > 0 { return configured.clone() }
+    if w.user.len() > 0 { w.user.clone() } else { w.fallback.clone() }
+}
+
+/// The program's name, such as `nvim` for `/usr/bin/nvim -f`.
+pub fn name(editor: str) -> str {
+    let program = editor.split(" ")[0].clone()
+    let slash = program.rfind("/") ?? return program
+    program[slash + 1..].clone()
+}
+
+/// The command that opens `path` at `line`.
+pub fn open(editor: str, path: str, line: u64) -> Vec<str> {
+    let file = if path.starts_with("-") { "./$path" } else { path.clone() }
+    let rest: Vec<str> = match name(editor) {
+        "hx" | "helix" | "zed" | "subl" => ["$file:$line"],
+        "code" | "code-insiders" | "codium" | "cursor" | "windsurf" => ["--goto", "$file:$line"],
+        "vi" | "vim" | "nvim" | "nano" | "emacs" | "emacsclient" | "kak" | "micro" | "ne" | "joe" => ["+$line", file],
+        _ => [file],
+    }
+    // The setting is a shell command, as it is for git.
+    let argv: Vec<str> = if name(editor) == editor { [editor.clone()] } else { ["/bin/sh", "-c", "$editor \"$$@\"", editor.clone()] }
+    argv.append_move(rest)
+    argv
+}

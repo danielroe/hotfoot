@@ -1,0 +1,88 @@
+/// Reading further back in the history.
+namespace hotfoot.past_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+/// Adds commits without files, which is quick.
+priv fn many(work: str, count: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    let script = ""
+    for i in 0..count { script = "${script}commit HEAD\ncommitter T <t@t.dev> ${1_000_000 + i} +0000\ndata <<X\nc$i\nX\n${if i == 0 { "from HEAD^0\n" } else { "" }}\n" }
+    std.sys.write_text("$work/.git/many", script)?
+    let _ = std.sys.Process.run_status(hotfoot.repo.program(work, ["/bin/sh", "-c", "git fast-import --quiet --force < .git/many && git reset --quiet --hard"]))?
+}
+
+/// Runs what the app wants for more history.
+priv fn older(mut a: hotfoot.app.App) -> bool needs { std.sys.Host } {
+    let .Run { argv, .. } = a.wants(.Past) else { return false }
+    let _ = a.finished(.Past, true, hotfoot.repo.stdout_of(a.repo.root, argv[1..].to_vec()), "")
+    true
+}
+
+test "the history goes on to its first commit, and stays that long when it is read again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "main"])
+        many(work, 700)?
+        let _ = git(work, ["update-ref", "refs/remotes/origin/main", "HEAD"])
+        a.refresh()
+        assert a.repo.commits.len() == 100 && a.wants(.Past) is .None
+        let _ = a.key(.Changes, 'G', 0)
+        assert older(mut a) && a.repo.commits.len() == 600 && a.cursor == 99
+        assert a.wants(.Past) is .None
+        a.refresh()
+        assert a.repo.commits.len() == 600 && a.cursor == 99 && a.motion.fresh.hashes.len() == 0
+        let _ = a.key(.Changes, 'G', 0)
+        assert older(mut a) && a.repo.commits.len() == 701
+        assert a.repo.commits[700].subject == "first"
+        let _ = a.key(.Changes, 'G', 0)
+        assert !older(mut a)
+    }
+}
+
+test "older commits of a long branch are its own, and an answer for another history is dropped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        many(work, 150)?
+        a.refresh()
+        let _ = a.key(.Changes, 'G', 0)
+        assert older(mut a)
+        assert a.repo.commits.len() == 152 && a.repo.commits[150].ahead && !a.repo.commits[151].ahead
+
+        a.depth = 100
+        a.refresh()
+        let _ = a.key(.Changes, 'G', 0)
+        let .Run { argv, .. } = a.wants(.Past) else { assert false; return }
+        let late = hotfoot.repo.stdout_of(work, argv[1..].to_vec())
+        hotfoot.history_tests.commit(work, "new.txt", "n\n", "new")?
+        a.refresh()
+        let _ = a.finished(.Past, true, late, "")
+        assert a.repo.commits.len() == 100
+    }
+}
+
+test "older commits are pushed or not like the last one that was read" {
+    provide { std.sys.Host } {
+        for behind in [0u64, 150] {
+            let t = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let work = "${t.path()}/work"
+            let a = hotfoot.history_tests.start(t.path())?
+            let _ = git(work, ["branch", "-m", "develop"])
+            many(work, 200)?
+            let _ = git(work, ["update-ref", "refs/remotes/origin/develop", "HEAD~$behind"])
+            let _ = git(work, ["branch", "--quiet", "--set-upstream-to", "origin/develop"])
+            let _ = git(work, ["update-ref", "-d", "refs/remotes/origin/main"])
+            a.refresh()
+            assert a.repo.base == "" && a.repo.upstream == "origin/develop"
+            let _ = a.key(.Changes, 'G', 0)
+            assert older(mut a)
+            assert a.repo.commits[120].unpushed == (behind > 0) && !a.repo.commits[180].unpushed
+        }
+    }
+}

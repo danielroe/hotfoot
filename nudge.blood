@@ -1,0 +1,93 @@
+/// What to do next, said beside what has just been done, and what a question is about to change.
+namespace hotfoot.app
+
+const LONGEST_NAMED: u64 = 44
+
+/// `subject` in quotes, cut short if need be.
+pub fn named(subject: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in subject.chars() {
+        if n == LONGEST_NAMED { return "\"${out.trim_end()}\u{2026}\"" }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    "\"$out\""
+}
+
+/// Says that `task` is done, and keeps it for `nudge`.
+pub fn App.say_done(mut a: App, task: Task) {
+    let text = a.done.clone()
+    a.say(text)
+    a.after = .Some(task)
+}
+
+/// The keys that are likely to be next after what the footer says was done, or nothing.
+pub fn App.nudge(a: App) -> str {
+    if a.failed {
+        // A push that was refused for commits that aren't known here can be asked again after that.
+        if a.message.contains("[rejected]") && (a.message.contains("fetch first") || a.message.contains("stale info")) { return "R fetch, then push again" }
+        return if a.place_to_open(.Changes) is .Some(p) { "e open ${p.path}:${p.line}" } else { "" }
+    }
+    let .Some(task) = a.after else { return "" }
+    let s = a.repo
+    if s.operation != .None { return "" }
+    let out: Vec<str> = []
+    match task {
+        .Push if s.stack is .None && a.repo.branch != hotfoot.repo.local_name(s.trunk) && a.layers().len() > 1 => out.push("s make a stack of these branches"),
+        .Push | .Fork => if a.pull_request is .Some(p) && a.asked_pull == s.branch {
+            if p.state == "OPEN" { out.push("o open #${p.number}") }
+        } else if a.could_open_pull() { out.push("o open a pull request") },
+        .Fetch => if s.unfetched || s.rewritten.theirs > 0 { out.push("p pull") } else if s.behind_base > 0 { out.push("u rebase onto ${s.base}") },
+        .Commit | .Amend | .Rebase | .Sign | .Split | .Uncommit | .Transfer | .Pull => {
+            let own = s.commits.find_index({ c => c.ahead && !c.pushed() }) is .Some(_)
+            if s.branch != "(detached)" && (if s.upstream.len() > 0 { s.to_push > 0 } else { s.trunk.len() > 0 && own }) { out.push("P push") }
+            if a.undoable { out.push("z undo") }
+        }
+        _ => (),
+    }
+    std.text.join(out, "   ")
+}
+
+/// Whether GitHub has said that this pushed branch has no pull request.
+priv fn App.could_open_pull(a: App) -> bool {
+    !a.off_github && a.pull_request is .None && a.asked_pull == a.repo.branch && a.repo.upstream.len() > 0
+        && a.repo.trunk.len() > 0 && a.repo.branch != hotfoot.repo.local_name(a.repo.trunk)
+}
+
+// Previews
+
+/// Fades the commits that go if the question on screen is answered with yes.
+pub fn App.foresee(mut a: App, hashes: Vec<str>) {
+    a.fading = hashes.clone()
+    a.motion.fade_at = 0
+}
+
+/// How far a commit has faded, in thousandths, or `None` when it stays.
+pub fn App.faded(a: App, hash: str) -> Option<u64> {
+    if !(a.mode is .Confirm { .. }) || !a.fading.contains(hash) { return .None }
+    if !a.repo.motion { return .Some(1000) }
+    if a.motion.fade_at == 0 { return .Some(0) }
+    .Some(std.num.min<u64>(std.u64.saturating_sub(a.motion.clock, a.motion.fade_at) * 1000 / FADE_NS, 1000))
+}
+
+/// What going from `to` back to `from` takes away and brings back, by author and subject: the hashes
+/// that go, and the subjects that return. A commit that only has another hash does neither.
+pub fn App.difference(a: App, from: str, to: str) -> (Vec<str>, Vec<str>) needs { std.sys.Process } {
+    let gone = a.between(from, to)
+    let back = a.between(to, from)
+    let hashes: Vec<str> = []
+    let subjects: Vec<str> = []
+    for (hash, key, _) in gone { if back.find_index({ b => b.1 == key }) is .None { hashes.push(hash.clone()) } }
+    for (_, key, subject) in back { if gone.find_index({ g => g.1 == key }) is .None { subjects.push(subject.clone()) } }
+    (hashes, subjects)
+}
+
+priv fn App.between(a: App, from: str, to: str) -> Vec<(str, str, str)> needs { std.sys.Process } {
+    let out: Vec<(str, str, str)> = []
+    for line in a.read(["log", "-n", "500", "--format=%H%x01%an%x01%s", "$from..$to"]).split("\n") {
+        let f = line.splitn("\u{1}", 3)
+        if f.len() == 3 { out.push((f[0].clone(), "${f[1]}\0${f[2]}", f[2].clone())) }
+    }
+    out
+}

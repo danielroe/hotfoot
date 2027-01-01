@@ -1,0 +1,77 @@
+namespace hotfoot.parts_tests
+
+const TODO: str = "pick aaaa111 # first\npick bbbb222 # second\nupdate-ref refs/heads/lower\n\npick cccc333 # third\n\n# Rebase 0..3 onto x\n# pick is a command\n"
+
+test "folding and dropping change one line of the todo" {
+    assert hotfoot.todo.edit(TODO, .Fold, "bbbb222ffff", "").unwrap_or("").contains("fixup bbbb222 # second\nupdate-ref")
+    assert hotfoot.todo.edit(TODO, .Drop, "aaaa111ffff", "").unwrap_or("").starts_with("drop aaaa111 # first\npick bbbb222")
+}
+
+test "moving swaps commits and leaves other branches at their place in the list" {
+    let up = hotfoot.todo.edit(TODO, .Over, "bbbb222ffff", "cccc333ffff") ?? ""
+    assert up.starts_with("pick aaaa111 # first\nupdate-ref refs/heads/lower\n\npick cccc333 # third\npick bbbb222 # second\n")
+    let down = hotfoot.todo.edit(TODO, .Over, "bbbb222ffff", "") ?? ""
+    assert down.starts_with("pick bbbb222 # second\npick aaaa111 # first\nupdate-ref")
+    let into = hotfoot.todo.edit(TODO, .Into, "cccc333ffff", "bbbb222ffff") ?? ""
+    assert into.starts_with("pick aaaa111 # first\npick bbbb222 # second\npick cccc333 # third\nupdate-ref refs/heads/lower\n")
+    let two = "pick aaaa111 # a\nupdate-ref refs/heads/low\n\npick bbbb222 # b\nupdate-ref refs/heads/mid\n\npick cccc333 # c\n"
+    assert hotfoot.todo.edit(two, .Over, "bbbb222ffff", "aaaa111ffff") == .Some("pick aaaa111 # a\nupdate-ref refs/heads/low\n\nupdate-ref refs/heads/mid\npick bbbb222 # b\n\npick cccc333 # c\n")
+    let over = hotfoot.todo.edit(TODO, .Over, "aaaa111ffff", "bbbb222ffff") ?? ""
+    assert over.starts_with("pick bbbb222 # second\nupdate-ref refs/heads/lower\npick aaaa111 # first\n")
+}
+
+test "the todo is left alone when the change is impossible" {
+    assert hotfoot.todo.edit(TODO, .Fold, "aaaa111ffff", "") is .None
+    assert hotfoot.todo.edit(TODO, .Over, "aaaa111ffff", "dddd444ffff") is .None
+    assert hotfoot.todo.edit(TODO, .Drop, "dddd444ffff", "") is .None
+    assert hotfoot.todo.edit("pick \npick aaaa111 # first\n", .Over, "aaaa111ffff", "bbbb222ffff") is .None
+}
+
+test "a new message is read from a file whose name the shell takes literally" {
+    let t = hotfoot.todo.edit(TODO, .Reword, "cccc333ffff", "/tmp/it's here") ?? ""
+    assert t.contains("pick cccc333 # third\nexec git commit --amend --quiet --allow-empty --file='/tmp/it'\\''s here'\n")
+}
+
+const CATALOG: str = "{\"schemaVersion\":1,\"repository\":\"\",\"stacks\":[{\"trunk\":{\"branch\":\"main\",\"head\":\"d\"},\"branches\":[{\"branch\":\"a\",\"base\":\"d\",\"pullRequest\":{\"number\":7,\"merged\":true}},{\"branch\":\"b\"},{\"branch\":\"c\",\"pullRequest\":{\"number\":9}}]}]}"
+
+test "a stacked branch is based on the nearest branch below that is not merged" {
+    let .Some(s) = hotfoot.stack.find(CATALOG, "c") else { assert false; return }
+    assert s.below(2) == "b"
+    assert s.below(1) == "main"
+    assert s.below(0) == "main"
+    assert s.index_of("c") == .Some(2)
+}
+
+test "no stack for other branches, the trunk, bad files and newer formats" {
+    assert hotfoot.stack.find(CATALOG, "other") is .None
+    assert hotfoot.stack.find(CATALOG, "main") is .None
+    assert hotfoot.stack.find("", "a") is .None
+    assert hotfoot.stack.find(CATALOG.replace("\"schemaVersion\":1", "\"schemaVersion\":2"), "a") is .None
+}
+
+priv fn picker() -> hotfoot.pick.Picker {
+    hotfoot.pick.Picker { title: "t", otherwise: "new branch", items: [
+        hotfoot.pick.Item { value: "origin/feat/ports" }, hotfoot.pick.Item { value: "origin/feat" }, hotfoot.pick.Item { value: "origin/main" },
+    ] }
+}
+
+test "an exact name comes before longer ones that contain it" {
+    let p = picker()
+    p.input.insert("origin/feat")
+    assert p.shown()[0] == 1
+    assert p.new_name() is .None
+    assert p.key(terminal.KEY_ENTER, 0) is .Chosen { value, listed } && value == "origin/feat" && listed
+}
+
+test "a new name comes after what matches, and enter on it says it is new" {
+    let p = picker()
+    p.input.insert("feat/p")
+    assert p.shown().len() == 1
+    let _ = p.key(terminal.KEY_DOWN, 0)
+    assert p.key(terminal.KEY_ENTER, 0) is .Chosen { value, listed } && value == "feat/p" && !listed
+}
+
+test "typing words in any order filters the list" {
+    assert hotfoot.pick.matches("origin/feat/ports", "PORT orig")
+    assert !hotfoot.pick.matches("origin/feat/ports", "port main")
+}

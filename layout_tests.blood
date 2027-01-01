@@ -1,0 +1,197 @@
+/// What the panes say, and what they leave out when all is as usual.
+namespace hotfoot.layout_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn rows(mut a: hotfoot.app.App, pane: hotfoot.app.Pane, w: u64) -> Vec<str> {
+    let g = terminal.new_grid(w, 30)
+    hotfoot.view.paint_pane(mut g, mut a, pane, true)
+    let out: Vec<str> = []
+    for y in 0..30u64 {
+        let line = ""
+        for x in 0..w { line.push(terminal.cell_text(g, x, y)) }
+        out.push(line.trim_end().clone())
+    }
+    out
+}
+
+/// The colour of the first letter of `text` in the Changes pane.
+priv fn ink(mut a: hotfoot.app.App, text: str) -> terminal.Color {
+    let g = terminal.new_grid(100, 30)
+    hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+    for y in 0..29u64 {
+        let line = ""
+        for x in 0..100u64 { line.push(terminal.cell_text(g, x, y)) }
+        // Every letter in these rows is one column and one byte wide.
+        if (try line.find(text)) is .Ok(x) { return terminal.cell_style(g, x, y).fg }
+    }
+    hotfoot.theme.palette(.Dark).bg
+}
+
+/// `feat` with one commit on the remote and one that isn't. Every commit is unsigned.
+priv fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    let _ = git(work, ["config", "hotfoot.icons", "false"])
+    let _ = git(work, ["config", "user.email", "me@x.dev"])
+    let _ = git(work, ["commit", "--quiet", "--amend", "--author=Me <me@x.dev>", "-m", "feat: sent"])
+    let _ = git("$root/remote", ["fetch", "--quiet", "$work", "feat:feat"])
+    let _ = git(work, ["fetch", "--quiet"])
+    let _ = git(work, ["branch", "--quiet", "--set-upstream-to", "origin/feat"])
+    hotfoot.history_tests.commit(work, "two.txt", "2\n", "fix(kit): not sent")?
+    let _ = git(work, ["commit", "--quiet", "--amend", "--author=Other <o@x.dev>", "-m", "fix(kit): not sent\n\nThe reason."])
+    a.refresh()
+    let _ = a.tick(a.read_at + 5_000_000_000)
+    a
+}
+
+test "commits are under the name of the remote branch that has them, and an age is said once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let seen = rows(mut a, .Changes, 60)
+        assert seen[0].starts_with(" feat \u{2191}1 \u{25cb} 2") && seen[0].ends_with("work")
+        assert seen[1] == "" && seen[2].contains("fix(kit): not sent") && seen[2].ends_with("now")
+        assert seen[3] == "" && seen[4] == " origin/feat"
+        assert seen[5].contains("feat: sent") && seen[7] == " origin/main"
+        hotfoot.history_tests.commit("${t.path()}/work", "3.txt", "3\n", "later")?
+        a.refresh()
+        let _ = a.tick(a.read_at + 5_000_000_000)
+        let more = rows(mut a, .Changes, 60)
+        assert more[2].ends_with("now") && !more[3].ends_with("now")
+        assert hotfoot.view.entry_at(a, 1) is .None && hotfoot.view.entry_at(a, 2) == .Some(0)
+    }
+}
+
+test "a commit's colour says whether it is pushed and signed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let pal = a.palette()
+        assert ink(mut a, "not sent") == pal.unsigned(false)
+        assert ink(mut a, "sent") != ink(mut a, "first")
+        for (signature, mine, theirs) in [(hotfoot.repo.Signature.Signed, pal.bright, pal.muted), (.Good, pal.bright, pal.muted), (.Bad, pal.red, pal.red)] {
+            for i in 0..a.repo.commits.len() { a.repo.commits[i].signature = signature }
+            assert ink(mut a, "not sent") == mine
+            a.repo.commits[0].subject = "x"
+            assert ink(mut a, "sent") == theirs
+            a.repo.commits[0].subject = "fix(kit): not sent"
+        }
+        a.repo.commits[2].signature = .Unsigned
+        assert ink(mut a, "first") == pal.dim
+    }
+}
+
+test "the header has lines for conflicts, new commits of main and another upstream, and no others" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        a.repo.upstream = "origin/other"
+        a.repo.behind_base = 3
+        a.repo.conflicts_known = true
+        assert rows(mut a, .Changes, 60)[1] == " follows origin/other"
+        assert rows(mut a, .Changes, 60)[2] == " 3 behind origin/main, no conflicts"
+        a.repo.conflicts = ["a.txt"]
+        assert rows(mut a, .Changes, 60)[2] == " \u{2717} conflicts with origin/main in a.txt"
+        assert hotfoot.view.entry_at(a, 4) == .Some(0)
+    }
+}
+
+test "a commit in the diff pane has its subject, then its facts, and its author when that is someone else" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let seen = rows(mut a, .Diff, 120)
+        assert seen[0] == " fix(kit): not sent"
+        assert seen[1].starts_with(" ${a.repo.commits[0].short()}  not signed  not pushed  ") && seen[1].ends_with("Other <o@x.dev>")
+        assert seen[3] == " The reason." && seen[5] == " two.txt" && !seen[6].contains("@@")
+        a.repo.commits[0].signature = .Good
+        assert rows(mut a, .Diff, 120)[1].contains("  verified  ")
+        a.select(1)
+        a.catch_up()
+        a.repo.me = "me@x.dev"
+        assert !rows(mut a, .Diff, 120)[1].contains("me@x.dev")
+    }
+}
+
+test "panes with titles don't repeat them, unless a title is too long to be read whole" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        a.titled = true
+        let _ = rows(mut a, .Diff, 120)
+        a.show_again()
+        assert a.title(.Changes) == "feat \u{b7} work" && a.title(.Diff) == "fix(kit): not sent"
+        assert rows(mut a, .Changes, 60)[0] == " \u{2191}1 \u{25cb} 2"
+        assert rows(mut a, .Diff, 120)[0].starts_with(" ${a.repo.commits[0].short()}")
+        let _ = rows(mut a, .Diff, 40)
+        a.show_again()
+        assert rows(mut a, .Diff, 40)[0] == " fix(kit): not sent"
+
+        std.sys.write_text("$work/new.txt", "one\ntwo\nthree\n")?
+        a.refresh()
+        a.select(0)
+        a.catch_up()
+        assert a.title(.Diff) == "new.txt" && !rows(mut a, .Diff, 120)[0].contains("new.txt")
+        let _ = a.key(.Diff, 'g', 0)
+        assert rows(mut a, .Diff, 30)[0].contains("new.txt")
+        for k in b"gjjv " { let _ = a.key(.Diff, k.to_u32(), 0); let _ = rows(mut a, .Diff, 120) }
+        assert !a.failed && git(work, ["show", ":new.txt"]) == "two"
+
+        a.untitle()
+        assert rows(mut a, .Changes, 60)[0].starts_with(" feat ")
+    }
+}
+
+test "a title has no control characters and an end" {
+    let a = hotfoot.app.App.new("/x")
+    a.found = true
+    a.repo.branch = "b\u{1b}]0;x\u{7}${std.text.repeat("y", 300)}"
+    let title = a.title(.Changes)
+    assert title.len() < 130 && !title.contains("\u{1b}") && !title.contains("\u{7}")
+    assert a.title(.Diff) == "diff"
+}
+
+test "icons take the place of letters and names, unless they are turned off" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        std.sys.write_text("$work/a.txt", "x\n")?
+        a.refresh()
+        assert rows(mut a, .Changes, 60)[3] == " M a.txt"
+        let _ = git(work, ["config", "hotfoot.icons", "true"])
+        a.refresh()
+        let seen = rows(mut a, .Changes, 60)
+        assert seen[0].starts_with(" \u{f418} feat") && seen[3] == " \u{f459} a.txt" && seen[7] == " \u{f4ac} origin/feat"
+    }
+}
+
+test "the parts of a subject, a hunk and a footer" {
+    for (subject, from) in [("feat: x", 6u64), ("fix(kit)!: x", 11), ("feat!: x", 7), ("Merge: x", 0), ("see http: x", 0), ("fix(kit: x", 0), (": x", 0), ("no kind", 0)] {
+        assert hotfoot.view.kind_end(subject) == from
+    }
+    assert hotfoot.view.hunk_place("@@ -1,7 +1,7 @@ pub fn at(x) {") == "pub fn at(x) {"
+    assert hotfoot.view.hunk_place("@@ -1 +1 @@") == "" && hotfoot.view.hunk_place("@@@ -1 -1 +1 @@@ f @@ g") == "f @@ g"
+    assert hotfoot.view.whole_hints("a one   b two   ? help", 40) == "a one   b two   ? help"
+    assert hotfoot.view.whole_hints("a one   b two   ? help", 20) == "a one   ? help"
+    assert hotfoot.view.whole_hints("a one   b two   ? help", 3) == "? help"
+}
+
+test "what a failed command said is not covered by the facts of a commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = a.finished(.Push, false, "", "fatal: no\nIt was not possible\nat all")
+        let seen = rows(mut a, .Diff, 80)
+        assert seen[0] == " fatal: no" && seen[1] == " It was not possible"
+    }
+}

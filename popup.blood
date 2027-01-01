@@ -1,0 +1,125 @@
+/// Asking in Rex's own popup what would be typed or searched for in the pane.
+///
+/// Rex opens its popup only for an action of its configuration, so that has one, `hotfoot_ask`,
+/// which takes the question as JSON. Without it, or without an app to show it, the pane asks.
+namespace hotfoot.app
+
+const MOST_ITEMS: u64 = 2000
+
+@derive(Copy, Eq, Show)
+pub enum Popup {
+    /// The next question can have one.
+    Ready
+    Open
+    /// The question is being answered in the pane.
+    Passed
+}
+
+/// What `hotfoot_ask` returns: an item's ID or typed text, or why there is neither.
+@derive(std.Json)
+priv struct Answered {
+    answer: Option<str>
+    text: Option<str>
+    why: str = ""
+}
+
+pub fn App.asking(a: App) -> bool { a.mode is .Ask { .. } | .Pick { .. } }
+
+/// The question on screen in the form that `hotfoot_ask` takes.
+pub fn App.question(a: App) -> Option<str> {
+    let w = std.json.Writer.new()
+    match a.mode {
+        // The pane shows what is found while it is typed.
+        .Ask { purpose: .Search(_), .. } => return .None,
+        .Ask { label, input, .. } => w.object { mut w =>
+            w.field_str("kind", "input")
+            w.field_object("prompt") { mut w =>
+                w.field_str("title", label)
+                w.field_str("value", input.text)
+                w.field_u64("timeout", 3600)
+            }
+        },
+        .Pick { picker, picking } => w.object { mut w =>
+            w.field_str("kind", "pick")
+            w.field_object("prompt") { mut w =>
+                w.field_str("title", picker.title)
+                w.field_str("placeholder", if picking is .Author { .. } { "Search, or type Name <address>" } else if picker.otherwise.len() > 0 { "Search, or type a new name" } else { "Search" })
+                w.field_bool("allow_other", picker.otherwise.len() > 0)
+                w.field_u64("timeout", 3600)
+                w.field_array("items") { mut w =>
+                    for i in 0..std.num.min<u64>(picker.items.len(), MOST_ITEMS) {
+                        w.object { mut w =>
+                            w.field_str("id", "$i")
+                            w.field_str("title", picker.items[i].value)
+                            w.field_str("icon", if picking is .Author { .. } { "person" } else if picker.items[i].value.starts_with("#") { "link" } else { "branch" })
+                            if picker.items[i].detail.len() > 0 { w.field_str("detail", picker.items[i].detail) }
+                        }
+                    }
+                }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(w.finish())
+}
+
+pub fn App.wants_popup(a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if !a.popups || a.popup != .Ready { return .None }
+    let .Some(q) = a.question() else { return .None }
+    let w = std.json.Writer.new()
+    w.object { mut w => w.field_str("spec", q) }
+    // A long list of branches doesn't fit in an argument.
+    let file = "${a.repo.git_dir}/hotfoot-question-${std.sys.Process.pid()}"
+    if (try std.sys.write_text(file, w.finish())) is .Err(_) { return .None }
+    .Run { task: .Popup, argv: ["rex", "do", "hotfoot_ask", "--json", "--timeout", "1h", "--args", "@$file"] }
+}
+
+/// Removes the popup request file left in `git_dir`.
+pub fn App.clean_popup(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    let file = "${a.repo.git_dir}/hotfoot-question-${std.sys.Process.pid()}"
+    if (try std.sys.Fs.remove(file)) is .Err(e) && e.kind != .NotFound { a.complain("could not remove $file: ${e.kind}") }
+}
+
+/// Applies what `hotfoot_ask` returned to the question on screen.
+pub fn App.heard_popup(mut a: App, ok: bool, stdout: str, stderr: str) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    a.clean_popup()
+    if a.popup != .Open { return .None }
+    a.popup = .Passed
+    a.rev += 1
+    a.no_popup = ""
+    if !ok {
+        a.no_popup = if stderr.contains("no action named") { "no popup: add hotfoot_ask to your Rex config" } else { "no popup: ${stderr.trim().split("\n")[0]}" }
+        return .None
+    }
+    let .Ok(said) = try std.json.decode<Answered>(stdout) else { a.no_popup = "no popup: hotfoot_ask gave no answer"; return .None }
+    if said.why == "cancelled" || said.why == "timeout" { a.mode = .Browse; return .None }
+    if said.why.len() > 0 {
+        a.no_popup = match said.why {
+            "unsupported" => "no popup: this Rex app is too old for one",
+            "no_client" => "no popup: no Rex app answered",
+            "busy" => "no popup: Rex is showing another",
+            _ => "no popup: ${said.why}",
+        }
+        return .None
+    }
+    match std.mem.replace(mut a.mode, .Browse) {
+        .Ask { label, purpose, .. } => {
+            a.mode = .Ask { label, input: hotfoot.input.Input.of(said.text ?? ""), purpose }
+            a.ask_key(terminal.KEY_ENTER, 0)
+        }
+        .Pick { picker, picking } => {
+            if said.answer is .Some(id) {
+                let i = (try std.num.parse_u64(id)).ok() ?? picker.items.len()
+                if i >= picker.items.len() { return .None }
+                return a.chose(picking, picker.items[i].value, true)
+            }
+            let typed = (said.text ?? "").trim().clone()
+            if typed.len() == 0 { return .None }
+            if picker.items.find_index({ i => i.value == typed }) is .Some(_) { return a.chose(picking, typed, true) }
+            picker.input = hotfoot.input.Input.of(typed)
+            let .Some(name) = picker.new_name() else { a.complain("$typed can't be used as a name"); return .None }
+            a.chose(picking, name, false)
+        }
+        other => { a.mode = other; .None }
+    }
+}

@@ -1,0 +1,55 @@
+/// The titles of the panes, where something else than hotfoot draws them.
+namespace hotfoot.app
+
+const LONGEST: u64 = 120
+
+/// The folder of the worktree, unless it is named after the branch.
+pub fn App.folder(a: App) -> str {
+    let slash = a.repo.root.rfind("/") ?? return ""
+    let name = a.repo.root[slash + 1..].clone()
+    if name == a.repo.branch || name == a.repo.branch.replace("/", "-") { "" } else { name }
+}
+
+/// What a pane shows: the branch, or the commit or file in the diff.
+pub fn App.title(a: App, pane: Pane) -> str {
+    if !a.found { return if pane == .Changes { "changes" } else { "diff" } }
+    let text = if pane == .Changes {
+        let folder = a.folder()
+        if folder.len() > 0 { "${a.repo.branch} \u{b7} $folder" } else { a.repo.branch.clone() }
+    } else {
+        match a.selected() {
+            .Some(.Commit(i)) => a.repo.commits[i].subject.clone(),
+            .Some(.File(i)) => if a.repo.files[i].from.len() > 0 { "${a.repo.files[i].from} \u{2192} ${a.repo.files[i].path}" } else { a.repo.files[i].path.clone() },
+            .Some(.Dir(i)) => a.dirs[i].path.clone(),
+            .Some(.Stashes) => "Stashes",
+            .Some(.Stash(i)) => a.repo.stashes[i].subject.clone(),
+            .Some(.Branch(i)) => a.stack_branch(i),
+            .Some(.Pull) => if a.pull_request is .Some(p) { "#${p.number} ${p.title}" } else { "" },
+            .None => "",
+        }
+    }
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        if n == LONGEST { out.push("\u{2026}"); break }
+        out.push(if code < 32 || code == 127 { " " } else { std.text.from_scalar(c) })
+        n += 1
+    }
+    let clean = out.trim().clone()
+    if clean.len() == 0 { "diff" } else { clean }
+}
+
+/// How many rows at the start of the diff only say what the title does. They stay in the diff, where
+/// staging a part of it needs them.
+pub fn App.repeated(a: App, width: u64) -> u64 {
+    if !a.titled || a.diff.rows.len() < 2 || a.diff.rows[0].kind != .File || !(a.selected() is .Some(.File(_))) { return 0 }
+    if a.title(.Diff).len() + 25 < width { 1 } else { 0 }
+}
+
+/// Goes back to saying in the panes what their titles would.
+pub fn App.untitle(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    a.titled = false
+    a.rev += 1
+    if a.shows_commit() && !a.is_holding() { a.show_again() }
+}

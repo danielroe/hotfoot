@@ -1,0 +1,74 @@
+/// Moving or copying a commit to any other branch, without checking that branch out.
+namespace hotfoot.app
+
+pub fn App.ask_transfer(mut a: App, hash: str, keep: bool) needs { std.sys.Process } {
+    let items: Vec<hotfoot.pick.Item> = []
+    for line in a.read(["for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)%09%(worktreepath)%09%(committerdate:relative)", "refs/heads"]).split("\n") {
+        let f = line.split("\t")
+        if f.len() != 3 || f[0] == a.repo.branch { continue }
+        let under = a.repo.under.find_index({ u => u.branch == f[0] }) is .Some(_)
+        items.push(hotfoot.pick.Item { value: f[0].clone(), detail: if under { "under this branch" } else if f[1].len() > 0 { "in ${short_place(f[1])}" } else { f[2].clone() } })
+    }
+    let verb = if keep { "Copy" } else { "Move" }
+    a.mode = .Pick {
+        picker: hotfoot.pick.Picker { title: "$verb ${hash[0..7]} to", items, otherwise: if a.repo.trunk.len() > 0 { "new branch from ${a.repo.trunk}" } else { "" } },
+        picking: .Transfer { hash: hash.clone(), keep },
+    }
+}
+
+pub fn App.transfer(mut a: App, hash: str, target: str, keep: bool) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Some(i) = a.rewritable(hash, 0) else { return .None }
+    if target == a.repo.branch { a.say("It is on $target already"); return .None }
+    let short = "${hash[0..7]} ${a.repo.commits[i].subject}"
+    let pushed = if keep || !a.repo.commits[i].pushed() { "" } else { " (pushed)" }
+    let parent = a.read(["show", "-s", "--format=%P", "$hash"])
+    if parent.len() == 0 { a.complain("The first commit can't go to another branch"); return .None }
+    let tip = a.read(["rev-parse", "--verify", "--quiet", "refs/heads/$target"])
+
+    if a.repo.under.find_index({ u => u.branch == target }) is .Some(k) {
+        let at = a.repo.under[k].at
+        if at <= i { a.say("$target has it already"); return .None }
+        if keep { a.complain("${a.repo.branch} is on top of $target, so move it there instead"); return .None }
+        let changed: Vec<str> = []
+        for u in a.repo.under { if u.at <= at { changed.push(u.branch.clone()) } }
+        if a.elsewhere(changed) is .Some(why) { a.complain(why); return .None }
+        let .Some(s) = a.rebase(hash, .Into, at - i, a.repo.commits[at].hash) else { return .None }
+        a.ask("Move $short$pushed down to $target?", [s], "Moved to $target")
+        return .None
+    }
+
+    let drop: Vec<Step> = []
+    if !keep {
+        let changed: Vec<str> = []
+        for u in a.repo.under { if u.at <= i { changed.push(u.branch.clone()) } }
+        if a.elsewhere(changed) is .Some(why) { a.complain(why); return .None }
+        let .Some(s) = a.rebase(hash, .Drop, 0, "") else { return .None }
+        drop.push(s)
+    }
+    if tip.len() > 0 && a.read(["merge-base", "$hash", "$tip"]) == hash {
+        if keep { a.say("$target has it already") } else { a.ask("$target has $short already. Drop it from ${a.repo.branch}$pushed?", drop, "Dropped from ${a.repo.branch}") }
+        return .None
+    }
+
+    let onto = if tip.len() > 0 { tip.clone() } else { a.read(["rev-parse", "--verify", "--quiet", "${a.repo.trunk}^{commit}"]) }
+    if onto.len() == 0 { a.complain("There is no main branch to start $target from"); return .None }
+    let merged = a.read(["merge-tree", "--write-tree", "--no-messages", "--name-only", "--merge-base=$parent", "$onto", "$hash"]).split("\n")
+    if merged.len() > 1 { a.complain("It conflicts with $target in ${merged[1]}"); return .None }
+    if merged[0].len() < 40 { a.complain("git could not apply it to $target"); return .None }
+    if merged[0] == a.read(["rev-parse", "$onto^{tree}"]) { a.complain("$target already has this change"); return .None }
+
+    let .Some(argv) = a.same_commit(merged[0], [onto], hash) else { return .None }
+    let place = a.read(["for-each-ref", "--format=%(worktreepath)", "refs/heads/$target"])
+    let steps: Vec<Step> = [Step { task: .Transfer, argv, capture: "{commit}" }]
+    steps.push(act(.Transfer, if place.len() > 0 {
+        // Uncommitted changes there stay, or git refuses.
+        ["git", "-C", place.clone(), "reset", "--keep", "{commit}"]
+    } else {
+        // git only does this if the branch is still where it was, or still doesn't exist.
+        ["git", "update-ref", "-m", "hotfoot: ${a.repo.branch}", "refs/heads/$target", "{commit}", if tip.len() > 0 { tip.clone() } else { NOWHERE.clone() }]
+    }))
+    steps.append_move(drop)
+    let kind = if tip.len() == 0 { ", a new branch from ${a.repo.trunk}" } else if place.len() > 0 { ", which is checked out in ${short_place(place)}" } else { "" }
+    a.ask("${if keep { "Copy" } else { "Move" }} $short$pushed to $target$kind?", steps, "${if keep { "Copied" } else { "Moved" }} to $target")
+    .None
+}

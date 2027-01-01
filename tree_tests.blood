@@ -1,0 +1,161 @@
+/// Changed files in folders, the choice of editor, and commits that arrive.
+namespace hotfoot.tree_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+/// Every file and folder in the list, indented as on screen.
+priv fn listed(a: hotfoot.app.App) -> str {
+    let out: Vec<str> = []
+    for e in a.entries {
+        if e is .Dir(i) { out.push("${dots(a.dirs[i].depth)}${a.dirs[i].name()}") }
+        if e is .File(i) { out.push("${dots(a.nests[i].depth)}${a.repo.files[i].path[a.nests[i].from..]}") }
+    }
+    std.text.join(out, " ")
+}
+
+priv fn dots(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out = "$out." }
+    out
+}
+
+priv fn messy(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    for f in ["src/ui/deep/one.ts", "src/ui/deep/two.ts", "src/main.ts", "lone/dir/x.ts", "top.ts"] {
+        let path = "$root/work/$f"
+        std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0])?
+        std.sys.write_text(path, "new\n")?
+    }
+    a.refresh()
+    a
+}
+
+test "files are in folders that fold, and folders with nothing but a folder in them are one row" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = messy(t.path())?
+        assert listed(a) == "lone/dir/ .x.ts src/ .main.ts .ui/deep/ ..one.ts ..two.ts top.ts"
+        a.select(1)
+        a.catch_up()
+        let _ = a.key(.Changes, 'j', 0)
+        assert a.wants(.Show) is .None
+        assert a.diff.rows.len() == 1 && a.diff.rows[0].text == "Every file in this folder is new"
+        let _ = a.key(.Changes, terminal.KEY_ENTER, 0)
+        assert listed(a) == "lone/dir/ .x.ts src/ top.ts" && a.cursor == 2
+        a.refresh()
+        assert listed(a) == "lone/dir/ .x.ts src/ top.ts" && a.cursor == 2
+        let _ = a.key(.Changes, terminal.KEY_ENTER, 0)
+        let _ = a.key(.Changes, '`', 0)
+        assert listed(a) == "lone/dir/x.ts src/main.ts src/ui/deep/one.ts src/ui/deep/two.ts top.ts"
+        a.catch_up()
+        assert a.diff_text.contains("src/main.ts")
+    }
+}
+
+test "space stages a folder and nothing beside it, and unstages it with its renames" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = messy(t.path())?
+        let _ = git(work, ["mv", "a.txt", "src/ui/a.txt"])
+        a.refresh()
+        let folder = a.entries.find_index({ e => e is .Dir(i) && a.dirs[i].path == "src/" && a.dirs[i].area == .Unstaged }) ?? 99
+        a.cursor = folder
+        let _ = a.key(.Changes, ' ', 0)
+        assert !a.failed
+        assert git(work, ["diff", "--cached", "--name-only", "--no-renames"]) == "a.txt\nsrc/main.ts\nsrc/ui/a.txt\nsrc/ui/deep/one.ts\nsrc/ui/deep/two.ts"
+        a.cursor = a.entries.find_index({ e => e is .Dir(i) && a.dirs[i].path == "src/" && a.dirs[i].area == .Staged }) ?? 99
+        a.show_selected()
+        assert a.diff_text.contains("rename to src/ui/a.txt")
+        let _ = a.key(.Changes, ' ', 0)
+        assert git(work, ["diff", "--cached", "--name-only"]) == ""
+    }
+}
+
+test "a folder with a conflict in it is not staged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = messy(t.path())?
+        let _ = git(work, ["add", "--all"])
+        let _ = git(work, ["commit", "--quiet", "-m", "files"])
+        let _ = git(work, ["switch", "--quiet", "-c", "other", "HEAD"])
+        for (branch, text) in [("other", "theirs\n"), ("feat", "ours\n")] {
+            let _ = git(work, ["switch", "--quiet", "$branch"])
+            for f in ["one.ts", "two.ts"] { std.sys.write_text("$work/src/ui/deep/$f", text)? }
+            let _ = git(work, ["commit", "--quiet", "--all", "-m", "$branch"])
+        }
+        let _ = git(work, ["merge", "--quiet", "other"])
+        a.refresh()
+        a.cursor = a.entries.find_index({ e => e is .Dir(_) }) ?? 99
+        let _ = a.key(.Changes, ' ', 0)
+        assert a.failed && git(work, ["diff", "--name-only", "--diff-filter=U"]) == "src/ui/deep/one.ts\nsrc/ui/deep/two.ts"
+    }
+}
+
+test "the editor is chosen as git does, and opens at the line" {
+    let w = hotfoot.editor.Wanted { user: "nano", fallback: "hx" }
+    assert w.choose("") == "nano" && w.choose("vim") == "vim"
+    assert (hotfoot.editor.Wanted { git: "kak", user: "nano" }).choose("vim") == "kak"
+    assert (hotfoot.editor.Wanted { fallback: "hx" }).choose("") == "hx"
+    assert hotfoot.editor.open("hx", "a.ts", 3) == ["hx", "a.ts:3"]
+    assert hotfoot.editor.open("nvim", "-a.ts", 3) == ["nvim", "+3", "./-a.ts"]
+    assert hotfoot.editor.open("code --wait", "a b.ts", 3) == ["/bin/sh", "-c", "code --wait \"$$@\"", "code --wait", "--goto", "a b.ts:3"]
+    assert hotfoot.editor.open("ed", "a.ts", 3) == ["ed", "a.ts"]
+}
+
+test "the editor comes from the environment" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("EDITOR", "nano")
+        std.sys.Env.TestControl.set("PATH", "/bin:/opt/bin")
+        std.sys.Fs.make_dir_all("/opt/bin")?
+        assert hotfoot.editor.wanted().choose("") == "nano"
+        std.sys.Env.TestControl.set("VISUAL", "code --wait")
+        assert hotfoot.editor.wanted().choose("") == "code --wait"
+        std.sys.Env.TestControl.set("GIT_EDITOR", "kak")
+        assert hotfoot.editor.wanted().choose("vim") == "kak"
+        assert hotfoot.editor.wanted().fallback == "vi"
+        std.sys.write_text("/opt/bin/hx", "")?
+        assert hotfoot.editor.wanted().fallback == "hx"
+    }
+}
+
+test "commits that a pull brings are listed before it and settle in after it, and rebased ones don't" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = git(work, ["push", "--quiet", "--set-upstream", "origin", "feat"])
+        hotfoot.history_tests.elsewhere(t.path(), "feat", "far.txt", "far\n")?
+        hotfoot.history_tests.commit(work, "mine.txt", "m\n", "mine")?
+        let _ = git(work, ["fetch", "--quiet"])
+        a.refresh()
+        assert a.motion.fresh.hashes.len() == 1
+        assert a.repo.incoming.len() == 1 && a.repo.incoming[0].subject == "from elsewhere"
+        assert !a.tick(a.read_at + 5_000_000_000) && a.motion.fresh.hashes.len() == 0
+        hotfoot.history_tests.press(mut a, "p")?
+        assert a.repo.incoming.len() == 0 && a.repo.commits[1].subject == "from elsewhere"
+        assert a.motion.fresh.hashes == [a.repo.commits[1].hash.clone()]
+        assert a.tick(a.read_at + 100_000_000)
+        assert (a.settled(a.repo.commits[1].hash) ?? 0) > 0 && a.settled(a.repo.commits[0].hash) is .None
+        assert !a.tick(a.read_at + 5_000_000_000) && a.motion.fresh.hashes.len() == 0
+
+        let _ = git(work, ["switch", "--quiet", "main"])
+        a.refresh()
+        assert a.motion.fresh.hashes.len() == 0
+        hotfoot.history_tests.press(mut a, "-")?
+        assert a.repo.branch == "feat" && a.motion.fresh.hashes.len() == 0
+    }
+}
+
+test "noise gives way to the text from the left" {
+    let (none, all) = hotfoot.app.settling("héllo wörld", 0, 3)
+    assert none == "" && all.len() > 0
+    let (half, _) = hotfoot.app.settling("héllo wörld", 500, 3)
+    assert half == "héllo"
+    assert hotfoot.app.settling("héllo", 1000, 3).0 == "héllo"
+}

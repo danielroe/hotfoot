@@ -1,0 +1,119 @@
+/// What is said about things that happen while nobody looks, or while a key is waited for.
+namespace hotfoot.presence_tests
+
+priv fn commit(a: hotfoot.app.App, name: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.commit(a.repo.root, "$name.txt", "$name\n", name)? }
+
+priv fn dots(mut a: hotfoot.app.App) -> str {
+    let g = terminal.new_grid(60, 20)
+    hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+    let out = ""
+    for y in 0..20u64 { if terminal.cell_text(g, 0, y) == "\u{2022}" { for x in 1..5u64 { out.push(terminal.cell_text(g, x, y)) }; out.push(";") } }
+    out
+}
+
+test "commits that come while nobody looks keep a dot until they are selected" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        commit(a, "seen")?
+        a.refresh()
+        assert a.unseen.len() == 0
+        a.set_away(true)
+        for n in ["far1", "far2"] { commit(a, n)? }
+        a.refresh()
+        a.set_away(false)
+        let _ = a.tick(a.read_at + 5_000_000_000)
+        assert dots(mut a) == "far2;far1;"
+        hotfoot.history_tests.select(mut a, "far1")
+        a.show_selected()
+        assert dots(mut a) == "far2;"
+        let _ = hotfoot.history_tests.git(a.repo.root, ["commit", "--quiet", "--amend", "--no-edit", "--date=2020-01-01T00:00:00Z"])
+        a.refresh()
+        assert dots(mut a) == "far2;"
+        let _ = hotfoot.history_tests.git(a.repo.root, ["reset", "--quiet", "--hard", "HEAD~1"])
+        a.refresh()
+        assert a.unseen.len() == 0
+    }
+}
+
+test "what was done here gets no dot, even when it ends after one has left" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("${a.repo.root}/a.txt", "x\n")?
+        a.refresh()
+        a.set_away(true)
+        hotfoot.history_tests.press(mut a, "cmine\n")?
+        assert a.repo.commits[0].subject == "mine" && a.unseen.len() == 0
+        let said = a.report()
+        assert said.starts_with("\x1b]7501;state=done:app=hotfoot:msg=") && said.ends_with("\x1b\\") && a.report() == ""
+        a.set_away(false)
+        assert a.report() == "\x1b]7501;state=idle:app=hotfoot\x1b\\"
+    }
+}
+
+test "a signature that takes long is said to wait for the key, and slow hooks are not" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        assert a.report() == ""
+        let second: u64 = 1_000_000_000
+        a.busy = .Some(.Commit)
+        a.watch_key(second)
+        a.watch_key(9 * second)
+        assert !a.waits_for_key
+        assert hotfoot.repo.attempt(a.repo.root, ["config", "commit.gpgsign", "true"]) is .None
+        a.refresh()
+        assert a.repo.signs
+        a.watch_key(10 * second)
+        a.watch_key(20 * second)
+        assert !a.waits_for_key && a.report().contains("state=working")
+        std.sys.write_text("${a.repo.git_dir}/COMMIT_EDITMSG", "now it signs\n")?
+        a.watch_key(21 * second)
+        assert !a.waits_for_key
+        a.watch_key(23 * second)
+        assert a.waits_for_key && a.report().contains("state=blocked:kind=auth")
+        a.busy = .None
+        a.watch_key(24 * second)
+        assert !a.waits_for_key
+    }
+}
+
+test "signing many commits only waits when one of them takes long" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let second: u64 = 1_000_000_000
+        a.busy = .Some(.Sign)
+        a.watch_key(second)
+        a.motion.signed = 1
+        a.watch_key(2 * second)
+        a.watch_key(3 * second)
+        assert !a.waits_for_key
+        a.watch_key(4 * second)
+        assert a.waits_for_key
+        a.motion.signed = 2
+        a.watch_key(5 * second)
+        assert !a.waits_for_key
+    }
+}
+
+test "a commit from elsewhere gets its dot also after something was done here" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("${a.repo.root}/a.txt", "x\n")?
+        a.refresh()
+        hotfoot.history_tests.press(mut a, "cmine\n")?
+        a.set_away(true)
+        commit(a, "theirs")?
+        a.refresh()
+        a.set_away(false)
+        assert a.is_unseen(a.repo.commits[0]) && !a.is_unseen(a.repo.commits[1])
+    }
+}

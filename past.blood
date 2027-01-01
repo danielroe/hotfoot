@@ -1,0 +1,28 @@
+/// Reading further back in the history as the selection gets near its end.
+namespace hotfoot.app
+
+const NEAR: u64 = 40
+
+pub fn App.wants_more(mut a: App) -> Effect {
+    let n = a.repo.commits.len()
+    // Fewer than were asked for means that this is all there is.
+    if n == 0 || n < a.depth || a.cursor + NEAR < a.entries.len() { return .None }
+    a.past_of = a.repo.commits[0].hash.clone()
+    .Run { task: .Past, argv: ["git", "rev-list", "--header", "-n", "${hotfoot.repo.MORE}", "--skip=$n", "HEAD"] }
+}
+
+/// Adds older commits to the end of the list, unless the history has changed since they were asked for.
+pub fn App.heard_more(mut a: App, ok: bool, stdout: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !ok || a.repo.commits.len() == 0 || a.repo.commits[0].hash != a.past_of || a.repo.commits.len() != a.depth { return }
+    a.depth += hotfoot.repo.MORE
+    // Which commits belong to so long a branch takes all of git's answers.
+    let last = a.repo.commits[a.repo.commits.len() - 1].clone()
+    if (a.repo.base.len() > 0 || a.repo.upstream.len() > 0) && (last.ahead || last.unpushed) { a.refresh(); return }
+    for c in hotfoot.repo.parse_commits(stdout) {
+        let older = c.clone()
+        older.ahead = last.ahead
+        older.unpushed = last.unpushed
+        a.repo.commits.push(older)
+    }
+    a.rearrange()
+}

@@ -1,0 +1,103 @@
+/// Which commits the staged lines belong to.
+namespace hotfoot.belong_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+/// Runs the search to its end, as the event loop does.
+priv fn search(mut a: hotfoot.app.App) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    let runs: u64 = 0
+    let effect = a.wants(.Belong)
+    while effect is .Run { task, argv } {
+        runs += 1
+        let out = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, argv))?
+        effect = a.finished(task, out.status is .Code { code } && code == 0, out.stdout, out.stderr)
+    }
+    runs
+}
+
+priv fn marked(a: hotfoot.app.App) -> str {
+    let out: Vec<str> = []
+    for c in a.repo.commits { if a.belongs(c.hash) > 0 { out.push("${c.subject} ${a.belongs(c.hash)}") } }
+    std.text.join(out, ", ")
+}
+
+/// `feat` with the commits top and low, for the first and the last lines of `code.txt`.
+priv fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    hotfoot.history_tests.commit(work, "code.txt", "t1\nt2\nt3\n", "top")?
+    hotfoot.history_tests.commit(work, "code.txt", "t1\nt2\nt3\nl1\nl2\n", "low")?
+    a.refresh()
+    a
+}
+
+priv fn stage(mut a: hotfoot.app.App, file: str, text: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.write_text("${a.repo.root}/$file", text)?
+    let _ = git(a.repo.root, ["add", "--all"])
+    a.refresh()
+}
+
+test "the commits that wrote the staged lines are found, those of main are not, and nothing is asked twice" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        assert search(mut a)? == 0
+        stage(mut a, "code.txt", "T1\nT2\nt3\nl1\n")?
+        assert search(mut a)? == 2 && marked(a) == "low 1, top 2"
+        assert search(mut a)? == 0
+        stage(mut a, "a.txt", "one\nmine\nthree\n")?
+        assert search(mut a)? == 3 && marked(a) == "low 1, top 2"
+        let _ = git(a.repo.root, ["reset", "--quiet"])
+        a.refresh()
+        assert marked(a) == "" && search(mut a)? == 0
+    }
+}
+
+test "lines added inside what one commit wrote belong to it, and those between two commits to neither" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        stage(mut a, "code.txt", "t1\nnew\nt2\nt3\nl1\nl2\n")?
+        let _ = search(mut a)?
+        assert marked(a) == "top 1"
+        stage(mut a, "code.txt", "t1\nt2\nt3\nnew\nl1\nl2\n")?
+        let _ = search(mut a)?
+        assert marked(a) == ""
+    }
+}
+
+test "an answer for what was staged before is dropped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        stage(mut a, "code.txt", "T1\nt2\nt3\nl1\nl2\n")?
+        let .Run { argv, .. } = a.wants(.Belong) else { assert false; return }
+        let out = git(a.repo.root, argv[1..].to_vec())
+        stage(mut a, "code.txt", "t1\nt2\nt3\nl1\nL2\n")?
+        assert a.finished(.Belong, true, out, "") is .None
+        assert marked(a) == "" && search(mut a)? == 2 && marked(a) == "low 1"
+    }
+}
+
+test "the mark is the key that adds the lines, beside the commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        stage(mut a, "code.txt", "T1\nt2\nt3\nl1\nl2\n")?
+        let _ = search(mut a)?
+        let _ = a.tick(a.read_at + 5_000_000_000)
+        hotfoot.history_tests.select(mut a, "top")
+        let g = terminal.new_grid(60, 24)
+        hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+        let rows: Vec<str> = []
+        for y in 0..24u64 { if terminal.cell_text(g, 53, y) == "A" { let row = ""; for x in 1..4u64 { row.push(terminal.cell_text(g, x, y)) }; rows.push(row) } }
+        assert rows == ["top"]
+        assert hotfoot.view.hints(a, .Changes).starts_with("A add the staged lines")
+        hotfoot.history_tests.press(mut a, "A")?
+        assert !a.failed && git(a.repo.root, ["show", "HEAD~1:code.txt"]) == "T1\nt2\nt3"
+    }
+}

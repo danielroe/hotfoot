@@ -1,0 +1,285 @@
+/// Putting commits in another order, and on another branch.
+namespace hotfoot.carry_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn commit(dir: str, name: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    hotfoot.history_tests.commit(dir, "$name.txt", "$name\n", name)?
+}
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.press(mut a, keys)? }
+
+priv fn select(mut a: hotfoot.app.App, subject: str) { hotfoot.history_tests.select(mut a, subject) }
+
+priv fn log(work: str, range: str) -> str needs { std.sys.Process } { hotfoot.history_tests.subjects(work, range) }
+
+/// The headings and commits of the branch as they are listed.
+priv fn listed(a: hotfoot.app.App) -> str {
+    let out: Vec<str> = []
+    for l in a.lines {
+        if l is .Heading(t) { if t == "origin/main" { break }; out.push("[$t]") }
+        if l is .Item(e) && a.entries[e] is .Commit(i) { out.push(a.repo.commits[i].subject.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// `low` with the commits one and two, and `top` on it with three and four.
+priv fn layered(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    let _ = git(work, ["switch", "--quiet", "-c", "low", "origin/main"])
+    for n in ["one", "two"] { commit(work, n)? }
+    let _ = git(work, ["switch", "--quiet", "-c", "top"])
+    for n in ["three", "four"] { commit(work, n)? }
+    let a = hotfoot.app.App.new(work)
+    a.refresh()
+    a
+}
+
+test "a carried commit is shown where it would land, and esc leaves it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = layered(t.path())?
+        let head = git(work, ["rev-parse", "HEAD"])
+        assert listed(a) == "[On this branch] four three [On low] two one"
+        select(mut a, "four")
+        let _ = a.key(.Changes, 'j', terminal.MOD_CTRL)
+        assert listed(a) == "[On this branch] three four [On low] two one"
+        press(mut a, "j")?
+        assert listed(a) == "[On this branch] three [On low] four two one"
+        press(mut a, "jjjjj")?
+        assert listed(a) == "[On this branch] three [On low] two one four"
+        assert a.selected() is .Some(.Commit(i)) && a.repo.commits[i].subject == "four"
+        let _ = a.key(.Changes, terminal.KEY_ESCAPE, 0)
+        assert listed(a) == "[On this branch] four three [On low] two one"
+        assert a.selected() is .Some(.Commit(0)) && git(work, ["rev-parse", "HEAD"]) == head
+    }
+}
+
+priv fn check_carry(subject: str, keys: str, top: str, low: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move t) }
+    let work = "${t.path()}/work"
+    let a = layered(t.path())?
+    select(mut a, subject)
+    let _ = a.key(.Changes, if keys.byte(0) == 'j' { terminal.KEY_DOWN } else { terminal.KEY_UP }, terminal.MOD_ALT)
+    press(mut a, "${keys[1..]}\n")?
+    assert !a.failed
+    assert log(work, "low..HEAD") == top
+    assert log(work, "origin/main..low") == low
+    assert a.selected() is .Some(.Commit(i)) && a.repo.commits[i].subject == subject
+    assert git(work, ["ls-files", "*.txt"]) == "a.txt\nfour.txt\none.txt\nthree.txt\ntwo.txt"
+}
+
+test "a commit moves down within its branch in one rebase" {
+    provide { std.sys.Host } {
+        for (subject, keys, top, low) in [
+            ("four", "j", "three,four", "two,one"),
+            ("four", "jj", "three", "four,two,one"),
+        ] {
+            check_carry(subject, keys, top, low)?
+        }
+    }
+}
+
+test "a commit moves down into the branch under it in one rebase" {
+    provide { std.sys.Host } {
+        for (subject, keys, top, low) in [
+            ("four", "jjj", "three", "two,four,one"),
+            ("four", "jjjj", "three", "two,one,four"),
+        ] {
+            check_carry(subject, keys, top, low)?
+        }
+    }
+}
+
+test "a commit moves up from the top of the branch under this one in one rebase" {
+    provide { std.sys.Host } {
+        for (subject, keys, top, low) in [
+            ("two", "k", "four,three,two", "one"),
+            ("two", "kk", "four,two,three", "one"),
+            ("two", "kkk", "two,four,three", "one"),
+        ] {
+            check_carry(subject, keys, top, low)?
+        }
+    }
+}
+
+test "the oldest commit moves up and a round-trip carry leaves history alone" {
+    provide { std.sys.Host } {
+        for (subject, keys, top, low) in [
+            ("one", "k", "four,three", "one,two"),
+            ("one", "kk", "four,three,one", "two"),
+            ("three", "kj", "four,three", "two,one"),
+        ] {
+            check_carry(subject, keys, top, low)?
+        }
+    }
+}
+
+test "the only commit of the branch under this one can be taken out of it, and undone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = git(work, ["switch", "--quiet", "-c", "top"])
+        commit(work, "two")?
+        a.refresh()
+        let before = git(work, ["rev-parse", "feat", "top"])
+        select(mut a, "feat one")
+        press(mut a, "wk\n")?
+        assert git(work, ["rev-parse", "feat"]) == git(work, ["rev-parse", "origin/main"])
+        assert log(work, "feat..top") == "two,feat one"
+        press(mut a, "zy")?
+        assert git(work, ["rev-parse", "feat", "top"]) == before
+    }
+}
+
+test "a commit doesn't go into a branch that is checked out in another worktree" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = layered(t.path())?
+        let _ = git(work, ["worktree", "add", "--quiet", "../tree", "low"])
+        let head = git(work, ["rev-parse", "HEAD", "low"])
+        select(mut a, "three")
+        press(mut a, "wj\n")?
+        assert a.failed && a.message.contains("low is checked out in") && git(work, ["rev-parse", "HEAD", "low"]) == head
+        select(mut a, "four")
+        press(mut a, "wblow\n")?
+        assert a.failed && a.mode is .Browse
+        press(mut a, "wj\n")?
+        assert log(work, "low..HEAD") == "three,four"
+    }
+}
+
+test "a commit moves to an unrelated branch, which keeps its worktree's changes, and undo puts both back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = layered(t.path())?
+        let _ = git(work, ["worktree", "add", "--quiet", "-b", "other", "../tree", "origin/main"])
+        std.sys.write_text("${t.path()}/tree/a.txt", "in progress\n")?
+        let before = git(work, ["rev-parse", "top", "low", "other"])
+        select(mut a, "three")
+        press(mut a, "wbother\n")?
+        assert hotfoot.history_tests.question(a).starts_with("Move ") && hotfoot.history_tests.question(a).contains("to other, which is checked out in")
+        press(mut a, "y")?
+        assert log(work, "low..top") == "four" && log(work, "origin/main..other") == "three"
+        assert git("${t.path()}/tree", ["status", "--short"]) == " M a.txt"
+        assert std.sys.Fs.read_text("${t.path()}/tree/three.txt")? == "three\n"
+        press(mut a, "zy")?
+        assert git(work, ["rev-parse", "top", "low", "other"]) == before
+        assert git("${t.path()}/tree", ["status", "--short"]) == " M a.txt"
+    }
+}
+
+test "a commit is copied, moved to a new branch, and moved down to a branch under this one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = layered(t.path())?
+        select(mut a, "four")
+        press(mut a, "wcfeat\ny")?
+        assert log(work, "origin/main..feat") == "four,feat one" && log(work, "low..top") == "four,three"
+        press(mut a, "wbbrand-new\ny")?
+        assert log(work, "origin/main..brand-new") == "four" && log(work, "low..top") == "three"
+        select(mut a, "three")
+        press(mut a, "wblow\ny")?
+        assert log(work, "origin/main..low") == "three,two,one" && log(work, "low..top") == ""
+    }
+}
+
+test "a commit that another branch has already is only dropped, and one that conflicts stays" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = layered(t.path())?
+        let _ = git(work, ["branch", "above"])
+        commit(work, "five")?
+        let _ = git(work, ["switch", "--quiet", "-c", "clash", "origin/main"])
+        hotfoot.history_tests.commit(work, "five.txt", "other\n", "clash")?
+        let _ = git(work, ["switch", "--quiet", "top"])
+        let _ = git(work, ["branch", "ahead"])
+        let _ = git(work, ["switch", "--quiet", "ahead"])
+        commit(work, "six")?
+        let _ = git(work, ["switch", "--quiet", "top"])
+        a.refresh()
+        let head = git(work, ["rev-parse", "HEAD"])
+        select(mut a, "five")
+        press(mut a, "wbclash\n")?
+        assert a.failed && a.message.contains("conflicts with clash in five.txt") && git(work, ["rev-parse", "HEAD"]) == head
+        press(mut a, "wbahead\n")?
+        assert hotfoot.history_tests.question(a).starts_with("ahead has ")
+        press(mut a, "y")?
+        assert log(work, "low..top") == "four,three" && log(work, "low..ahead") == "six,five,four,three"
+    }
+}
+
+test "the only commit of a middle branch can go to the top of the branch below it" {
+    provide { std.sys.Host } {
+        for (keys, top, mid, low) in [("wj\n", "five,four,three", "", "one,feat one"), ("wjj\n", "five,four,three", "", "feat one,one"), ("wk\n", "five,four,one,three", "", "feat one")] {
+            let t = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let work = "${t.path()}/work"
+            let a = hotfoot.history_tests.start(t.path())?
+            let _ = git(work, ["switch", "--quiet", "-c", "mid"])
+            commit(work, "one")?
+            let _ = git(work, ["switch", "--quiet", "-c", "top"])
+            for n in ["three", "four", "five"] { commit(work, n)? }
+            a.refresh()
+            if keys == "wk\n" { let _ = git(work, ["worktree", "add", "--quiet", "../tree", "feat"]) }
+            select(mut a, "one")
+            press(mut a, keys)?
+            assert a.message.starts_with("Moved")
+            assert log(work, "origin/main..feat") == low && log(work, "feat..mid") == mid
+            assert log(work, "mid..top") == if keys == "wk\n" { "five,four,three,one" } else { top }
+        }
+    }
+}
+
+test "undo takes a copy back, and removes a branch that was made for a commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = layered(t.path())?
+        let before = git(work, ["for-each-ref", "refs/heads"])
+        for keys in ["wcfeat\ny", "wcbrand-new\ny", "wbbrand-new\ny"] {
+            select(mut a, "four")
+            press(mut a, keys)?
+            assert git(work, ["for-each-ref", "refs/heads"]) != before
+            // Someone else makes a branch meanwhile, which is not part of it.
+            let _ = git(work, ["branch", "theirs"])
+            press(mut a, "z")?
+            assert !hotfoot.history_tests.question(a).contains("0000000")
+            press(mut a, "y")?
+            assert git(work, ["rev-parse", "--verify", "--quiet", "theirs"]).len() > 0
+            let _ = git(work, ["branch", "-D", "theirs"])
+            assert git(work, ["for-each-ref", "refs/heads"]) == before
+        }
+    }
+}
+
+test "a commit of a branch that is checked out elsewhere doesn't leave it, and nothing moves to where it is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = layered(t.path())?
+        select(mut a, "four")
+        press(mut a, "wbtop\n")?
+        assert a.mode is .Browse
+        let _ = git(work, ["worktree", "add", "--quiet", "../tree", "low"])
+        select(mut a, "two")
+        press(mut a, "wbfeat\n")?
+        assert a.failed && a.message.contains("low is checked out in") && a.mode is .Browse
+    }
+}

@@ -1,0 +1,48 @@
+/// The checks of a pull request after a push, which GitHub takes a while to start and to list.
+namespace hotfoot.app
+
+const START_NS: u64 = 180_000_000_000
+
+/// Asks about the pull request again soon, and keeps what is known until then.
+pub fn App.recheck_pull(mut a: App) {
+    if a.pull_request is .Some(_) && a.asked_pull == a.repo.branch { a.pull_at = 0; a.merging_at = 0 } else { a.forget_pull() }
+}
+
+/// Notes a push of this branch to a pull request that git keeps no remote branch for.
+pub fn App.note_push(mut a: App, argv: Vec<str>) needs { std.sys.Process } {
+    if a.repo.upstream_head.len() == 0 || a.repo.commits.len() == 0 || argv.len() < 2 { return }
+    let t = a.target()
+    if argv[argv.len() - 1] != "HEAD:refs/heads/${t.branch}" || argv[argv.len() - 2] != t.remote { return }
+    a.pushed = a.repo.commits[0].hash.clone()
+    a.pushed_over = a.repo.upstream_head.clone()
+}
+
+/// Notes that the pull request has a new last commit, whose checks take a while to be listed.
+pub fn App.renew(mut a: App, old: PullRequest, p: PullRequest) {
+    if old.number != p.number { a.renewed_at = 0; a.expected = 0; return }
+    if old.head == p.head { return }
+    a.renewed_at = a.pull_at
+    let listed = old.latest().len()
+    a.expected = if old.waiting { std.num.max<u64>(a.expected, listed) } else { listed }
+}
+
+/// Decides whether the checks that GitHub lists are those of the last push. They aren't while it
+/// still names an older commit, nor while there are fewer than there were.
+pub fn App.judge_checks(mut a: App) needs { std.sys.Process, std.sys.Clock } {
+    let .Some(shown) = a.pull_request else { a.stale = false; return }
+    let p = shown.clone()
+    let now = std.sys.Clock.now()
+    let head = if a.repo.commits.len() > 0 { a.repo.commits[0].hash.clone() } else { "" }
+    let level = a.repo.upstream.len() > 0 && a.repo.to_push == 0 && a.repo.to_pull == 0 && !a.repo.unfetched
+    // A commit that isn't here is a newer one that someone else pushed.
+    let behind = p.state == "OPEN" && a.asked_pull == a.repo.branch && level && p.head != head && a.read(["cat-file", "-t", "${p.head}"]) == "commit"
+    if !behind { a.stale_since = 0 } else if a.stale_since == 0 { a.stale_since = now }
+    a.stale = behind && std.u64.saturating_sub(now, a.stale_since) < START_NS
+    let few = a.renewed_at > 0 && std.u64.saturating_sub(now, a.renewed_at) < START_NS && p.latest().len() < a.expected
+    let waiting = p.state == "OPEN" && (a.stale || few)
+    if waiting != p.waiting {
+        p.waiting = waiting
+        a.pull_request = .Some(p)
+        a.rev += 1
+    }
+}

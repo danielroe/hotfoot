@@ -1,0 +1,293 @@
+/// Commits that were rewritten after they were pushed.
+namespace hotfoot.rewritten_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn commit(dir: str, name: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    hotfoot.history_tests.commit(dir, "$name.txt", "$name\n", name)?
+}
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.press(mut a, keys)? }
+
+priv fn question(a: hotfoot.app.App) -> str { hotfoot.history_tests.question(a) }
+
+/// `feat` with the commits one, two and three, all pushed.
+priv fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    let _ = git(work, ["commit", "--quiet", "--amend", "-m", "one"])
+    for n in ["two", "three"] { commit(work, n)? }
+    a.refresh()
+    press(mut a, "P\n")?
+    let _ = a.tick(a.read_at + 5_000_000_000)
+    a
+}
+
+/// How many are new on each side, and what is left there: to push, to pull, older versions, and
+/// those without a newer one here.
+priv fn counts(a: hotfoot.app.App) -> str {
+    let news: u64 = 0
+    for c in a.repo.commits { if c.unpushed && !c.kept { news += 1 } }
+    "$news ${a.repo.rewritten.theirs} ${a.repo.rewritten.old} ${a.repo.rewritten.gone}"
+}
+
+priv fn top(mut a: hotfoot.app.App) -> str {
+    let g = terminal.new_grid(80, 24)
+    hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+    let out = ""
+    for y in 0..4u64 { for x in 0..80u64 { out.push(terminal.cell_text(g, x, y)) }; out.push("\n") }
+    out
+}
+
+test "after rewording a pushed commit only that one is new, nothing is to pull, and p leaves it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        assert counts(a) == "0 0 0 0"
+        hotfoot.history_tests.select(mut a, "one")
+        press(mut a, "r!\n")?
+        assert a.repo.to_push == 3 && a.repo.to_pull == 3
+        assert counts(a) == "1 0 3 0" && a.repo.incoming.len() == 0
+        assert a.repo.commits[0].kept && a.repo.commits[1].kept && !a.repo.commits[2].kept
+        assert top(mut a).contains("\u{2191}1 ") && !top(mut a).contains("\u{2193}") && top(mut a).contains("rewritten: P replaces 3 on origin/feat")
+
+        let head = git(work, ["rev-parse", "HEAD"])
+        press(mut a, "p")?
+        assert a.mode is .Menu { title, .. } && title == "origin/feat has only older versions"
+        press(mut a, "\n")?
+        assert question(a) == "Replace 3 commits on origin/feat with 3 commits from here?"
+        press(mut a, "y")?
+        assert counts(a) == "0 0 0 0" && git(work, ["rev-parse", "origin/feat"]) == head
+        assert hotfoot.history_tests.subjects("${t.path()}/remote", "main..feat") == "three,two,one!"
+    }
+}
+
+priv fn check_rewrite_kind(how: str, want: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move t) }
+    let work = "${t.path()}/work"
+    let a = start(t.path())?
+    match how {
+        "amend" => { std.sys.write_text("$work/three.txt", "3\n")?; let _ = git(work, ["commit", "--quiet", "--amend", "--all", "--no-edit"]) }
+        "fold" => { hotfoot.history_tests.select(mut a, "three"); press(mut a, "fy")? }
+        "drop" => { hotfoot.history_tests.select(mut a, "two"); press(mut a, "dy")? }
+        // As signing does, which leaves all but the hash alone.
+        _ => { let _ = std.sys.Process.run_status(hotfoot.repo.program(work, ["/usr/bin/env", "GIT_COMMITTER_NAME=Someone", "git", "rebase", "--quiet", "--force-rebase", "origin/main"]))? }
+    }
+    a.refresh()
+    assert "$how ${counts(a)}" == "$how $want"
+    press(mut a, "P")?
+    assert question(a).contains("1 of them has no newer version here") == want.ends_with(" 1")
+}
+
+test "an amended or re-signed commit is told from what is left of it" {
+    provide { std.sys.Host } {
+        check_rewrite_kind("amend", "1 0 1 0")?
+        check_rewrite_kind("again", "0 0 3 0")?
+    }
+}
+
+test "a folded or dropped commit is told from what is left of it" {
+    provide { std.sys.Host } {
+        check_rewrite_kind("fold", "1 0 2 1")?
+        check_rewrite_kind("drop", "0 0 2 1")?
+    }
+}
+
+test "commits that were taken back can be removed there or returned" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["reset", "--quiet", "--hard", "HEAD~2"])
+        a.refresh()
+        assert counts(a) == "0 0 2 2" && top(mut a).contains("taken back: P removes, p returns 2 on origin/feat")
+        press(mut a, "p")?
+        assert counts(a) == "0 0 0 0" && a.repo.commits[0].subject == "three"
+        let _ = git(work, ["reset", "--quiet", "--hard", "HEAD~2"])
+        a.refresh()
+        press(mut a, "P")?
+        assert question(a) == "Remove 2 commits from origin/feat? 2 of them have no newer version here"
+        press(mut a, "y")?
+        assert hotfoot.history_tests.subjects("${t.path()}/remote", "main..feat") == "one"
+    }
+}
+
+test "someone else's commits are still to pull, also on top of older versions" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        hotfoot.history_tests.elsewhere(t.path(), "feat", "theirs.txt", "x\n")?
+        press(mut a, "R")?
+        assert counts(a) == "0 1 0 0" && a.repo.incoming[0].subject == "from elsewhere"
+        hotfoot.history_tests.select(mut a, "three")
+        press(mut a, "r!\n")?
+        assert counts(a) == "1 1 1 0"
+        press(mut a, "P")?
+        assert question(a).starts_with("OVERWRITE origin/feat? 1 commit")
+        press(mut a, "np")?
+        assert a.mode is .Menu { title, .. } && title == "origin/feat has 1 new, and older versions"
+        press(mut a, "u")?
+        assert hotfoot.history_tests.subjects(work, "origin/main..HEAD") == "from elsewhere,three,two,one" && counts(a) == "0 0 0 0"
+    }
+}
+
+test "p can take the versions on the remote branch, with new commits on top, and z brings mine back" {
+    provide { std.sys.Host } {
+        for added in [false, true] {
+            let t = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let work = "${t.path()}/work"
+            let a = start(t.path())?
+            hotfoot.history_tests.select(mut a, "two")
+            press(mut a, "r!\n")?
+            if added { commit(work, "four")? }
+            std.sys.write_text("$work/a.txt", "in progress\n")?
+            a.refresh()
+            let mine = git(work, ["rev-parse", "HEAD"])
+            press(mut a, "p")?
+            let .Menu { choices, .. } = a.mode else { assert false; return }
+            assert choices[1].label == if added { "undo your changes to 1: take those, 1 new on top" } else { "undo your changes to 1: take those" }
+            press(mut a, "u")?
+            assert !a.failed
+            assert hotfoot.history_tests.subjects(work, "origin/main..HEAD") == if added { "four,three,two,one" } else { "three,two,one" }
+            assert a.repo.to_pull == 0 && std.sys.Fs.read_text("$work/a.txt")? == "in progress\n"
+            press(mut a, "zy")?
+            assert git(work, ["rev-parse", "HEAD"]) == mine && std.sys.Fs.read_text("$work/a.txt")? == "in progress\n"
+        }
+    }
+}
+
+test "p can look for newer commits first, and a new commit under a rewritten one is left to git" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        hotfoot.history_tests.select(mut a, "three")
+        press(mut a, "r!\n")?
+        hotfoot.history_tests.elsewhere(t.path(), "feat", "theirs.txt", "x\n")?
+        press(mut a, "pf")?
+        assert counts(a) == "1 1 1 0"
+        commit("${t.path()}/work", "four")?
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "four")
+        press(mut a, " j p")?
+        let .Menu { choices, .. } = a.mode else { assert false; return }
+        assert choices.len() == 3 && choices[1].key == 'g' && choices[2].key == 'f'
+    }
+}
+
+test "a version of one's own commit that someone else changed is not an older one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let theirs = "${t.path()}/theirs"
+        let _ = git(t.path(), ["clone", "--quiet", "--branch", "feat", "remote", "theirs"])
+        hotfoot.history_tests.settle(theirs)
+        std.sys.write_text("$theirs/three.txt", "better\n")?
+        let _ = git(theirs, ["commit", "--quiet", "--all", "--amend", "--no-edit"])
+        let _ = git("${t.path()}/remote", ["fetch", "--quiet", "--force", "$theirs", "feat:feat"])
+        press(mut a, "R")?
+        assert counts(a) == "1 1 0 0"
+        press(mut a, "P")?
+        assert question(a).starts_with("OVERWRITE origin/feat? 1 commit")
+        press(mut a, "np")?
+        assert question(a) == "" && !a.message.contains("older versions")
+        let _ = git(work, ["rebase", "--abort"])
+    }
+}
+
+test "what was merged on the remote branch is new, and only what was here once is old" {
+    let there = [("m", "k t", "x 1", "merge"), ("s", "b", "x 2", "side"), ("t", "o", "me 3", "three"), ("o", "b", "me 1", "one")]
+    let text = ""
+    for (h, parents, key, message) in there {
+        let of: Vec<str> = []
+        for p in parents.split(" ") { of.push(std.text.repeat(if p == "k" { "s" } else { p }, 40)) }
+        text = "$text${std.text.repeat(h, 40)}\u{1}${std.text.join(of, " ")}\u{1}$key\u{1}$message\n\0\n"
+    }
+    let here = "${std.text.repeat("n", 40)}\u{1}${std.text.repeat("b", 40)}\u{1}me 1\u{1}one, better\n\0\n"
+    let s = hotfoot.repo.Snapshot {}
+    hotfoot.repo.compare(mut s, hotfoot.repo.Sides { theirs: text, ours: here, marks: "", past: "0 ${std.text.repeat("t", 40)} me" })
+    assert s.rewritten.theirs == 2 && s.rewritten.old == 2 && s.rewritten.gone == 1
+    assert s.incoming.len() == 2 && s.incoming[1].subject == "side"
+}
+
+test "when someone else drops a commit on the remote branch, p takes that over and P warns" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let theirs = "${t.path()}/theirs"
+        let _ = git(t.path(), ["clone", "--quiet", "--branch", "feat", "remote", "theirs"])
+        hotfoot.history_tests.settle(theirs)
+        let _ = git(theirs, ["rebase", "--quiet", "--onto", "HEAD~2", "HEAD~1"])
+        let _ = git("${t.path()}/remote", ["fetch", "--quiet", "--force", "$theirs", "feat:feat"])
+        press(mut a, "R")?
+        assert a.repo.rewritten.old == 0 && a.repo.rewritten.theirs == 1
+        press(mut a, "P")?
+        assert question(a).starts_with("OVERWRITE origin/feat? 1 commit")
+        press(mut a, "np")?
+        assert !a.failed && hotfoot.history_tests.subjects(work, "origin/main..HEAD") == "three,one"
+    }
+}
+
+test "a commit with another message and other changes is still known by its author and date" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        let _ = git(work, ["commit", "--quiet", "--amend", "--no-edit", "--date=2020-01-01T00:00:03Z"])
+        a.refresh()
+        press(mut a, "Py")?
+        std.sys.write_text("$work/three.txt", "other\n")?
+        let _ = git(work, ["commit", "--quiet", "--all", "--amend", "-m", "renamed"])
+        a.refresh()
+        assert counts(a) == "1 0 1 0"
+        press(mut a, "p")?
+        assert a.mode is .Menu { .. }
+        press(mut a, "u")?
+        assert hotfoot.history_tests.subjects(work, "origin/main..HEAD") == "three,two,one"
+    }
+}
+
+test "what is staged stays staged when only messages go back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path())?
+        hotfoot.history_tests.select(mut a, "three")
+        press(mut a, "r!\n")?
+        std.sys.write_text("$work/a.txt", "staged\n")?
+        let _ = git(work, ["add", "a.txt"])
+        a.refresh()
+        press(mut a, "pu")?
+        assert !a.failed && git(work, ["status", "--short"]) == "M  a.txt"
+        assert hotfoot.history_tests.subjects(work, "origin/main..HEAD") == "three,two,one"
+    }
+}
+
+test "a commit ID mentioned only in a reflog message is still incoming" {
+    let remote = std.text.repeat("a", 40)
+    let local = std.text.repeat("b", 40)
+    let parent = std.text.repeat("c", 40)
+    let s = hotfoot.repo.Snapshot {}
+    hotfoot.repo.compare(mut s, hotfoot.repo.Sides {
+        theirs: "$remote\u{1}$parent\u{1}them 1\u{1}remote only\n\0\n",
+        ours: "",
+        marks: "",
+        past: "${std.text.repeat("0", 40)} $local T <t@t.dev> 1 +0000\tcommit: mentions $remote\n",
+    })
+    assert s.rewritten.theirs == 1
+    assert s.rewritten.old == 0 && s.rewritten.gone == 0
+    assert s.incoming.len() == 1 && s.incoming[0].subject == "remote only"
+}

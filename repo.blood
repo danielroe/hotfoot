@@ -1,0 +1,637 @@
+/// A repository's state, read with the `git` command. Parsing is pure; `load` runs git.
+namespace hotfoot.repo
+
+/// How many commits are read at first, and how many more each time the end comes near.
+pub const HISTORY: u64 = 100
+pub const MORE: u64 = 500
+const LARGEST_FILE: u64 = 64_000_000
+const OPTIONAL_LOCKS: str = "--no-optional-locks"
+
+@derive(Copy, Eq, Show)
+pub enum Area { Unstaged, Staged, Conflicted }
+
+pub struct File {
+    pub path: str
+    /// Where a renamed file was, or empty.
+    pub from: str = ""
+    /// git's status letter, or `?` for an untracked file.
+    pub status: u8
+    pub area: Area
+}
+
+/// Whether a commit is signed, and what git said when it checked the signature.
+@derive(Copy, Eq, Show)
+pub enum Signature { Unsigned, Signed, Good, Bad }
+
+pub struct Commit {
+    pub hash: str
+    pub parents: u64 = 0
+    pub author: str = ""
+    pub time: u64 = 0
+    pub subject: str = ""
+    pub signature: Signature = .Unsigned
+    /// On this branch and not on the base branch.
+    pub ahead: bool = false
+    /// Not on the upstream branch.
+    pub unpushed: bool = false
+    /// On a remote branch other than the upstream.
+    pub afar: bool = false
+    /// The upstream branch has the same commit under another hash.
+    pub kept: bool = false
+    /// The upstream branch has an older version of it, or the same one under another hash.
+    pub older: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Operation { None, Rebase, Merge, CherryPick }
+
+/// A local branch whose last commit is one of this branch's own, so this branch builds on it.
+pub struct Under {
+    pub branch: str
+    /// Its last commit, as an index into `commits`.
+    pub at: u64
+    /// The oldest of the branches at that commit.
+    pub first: bool
+}
+
+/// A remote branch whose last commit is one of this branch's own.
+pub struct Afar {
+    /// With the remote, such as `origin/fix/x`.
+    pub name: str
+    pub at: u64
+    /// There is a local branch of the same name.
+    pub local: bool
+}
+
+/// A saved stash entry from `git stash list`.
+pub struct Stash {
+    pub ref_name: str
+    pub subject: str
+}
+
+/// A commit that the upstream has and this branch doesn't.
+pub struct Incoming {
+    pub subject: str
+}
+
+pub struct Snapshot {
+    pub root: str = ""
+    pub git_dir: str = ""
+    pub common_dir: str = ""
+    /// The branch checked out, or being rebased.
+    pub branch: str = ""
+    pub head: str = ""
+    pub upstream: str = ""
+    /// The commit that the upstream is at, when only a pull request says so.
+    pub upstream_head: str = ""
+    /// The pull request has commits that aren't in this repository yet.
+    pub unfetched: bool = false
+    pub to_push: u64 = 0
+    pub to_pull: u64 = 0
+    /// The repository's main branch, such as `origin/main`, or empty.
+    pub trunk: str = ""
+    /// What this branch starts from: the branch below it in a stack, or else the trunk.
+    pub base: str = ""
+    pub stack: Option<hotfoot.stack.Stack> = .None
+    /// From the top, and the oldest first where several are at one commit.
+    pub under: Vec<Under> = []
+    /// From the top, in the order of their names where several are at one commit.
+    pub on_remote: Vec<Afar> = []
+    /// What a pull would bring, newest first, as far as it has been fetched.
+    pub incoming: Vec<Incoming> = []
+    /// What rewriting has left on the upstream branch.
+    pub rewritten: Rewritten = Rewritten {}
+    /// git's `core.editor`, or empty.
+    pub editor: str = ""
+    /// git's `user.email`, or empty.
+    pub me: str = ""
+    /// `hotfoot.motion` in git's settings.
+    pub motion: bool = true
+    /// `commit.gpgsign` in git's settings.
+    pub signs: bool = false
+    /// `hotfoot.icons` in git's settings.
+    pub icons: bool = true
+    /// `hotfoot.theme` in git's settings (`dark`, `light`, or `ansi`).
+    pub theme: str = ""
+    pub behind_base: u64 = 0
+    /// The commit that `base` resolved to, when known without another git call.
+    pub base_oid: str = ""
+    /// Custom `merge.*.driver` settings active when `conflicts` was computed.
+    pub merge_config: str = ""
+    /// Raw output of `git status --porcelain=v2 --branch -z --untracked-files=all`.
+    pub status_text: str = ""
+    /// Files that conflict when this branch is merged with the base.
+    pub conflicts: Vec<str> = []
+    /// Whether `conflicts` has been checked for the current `(head, base)`.
+    pub conflicts_known: bool = false
+    pub operation: Operation = .None
+    /// Which commit a rebase is at, and of how many, or zeros.
+    pub at: u64 = 0
+    pub of: u64 = 0
+    /// The rebase in progress belongs to `gh stack`.
+    pub stacking: bool = false
+    pub files: Vec<File> = []
+    pub stashes: Vec<Stash> = []
+    pub commits: Vec<Commit> = []
+}
+
+/// Whether any remote branch has it, so that others can have it too.
+pub fn Commit.pushed(c: Commit) -> bool { !c.unpushed || c.afar }
+
+pub fn Commit.short(c: Commit) -> str { c.hash[0..std.num.min<u64>(7, c.hash.len())].clone() }
+
+/// Fills the branch and the files from `git status --porcelain=v2 --branch -z`.
+pub fn parse_status(text: str, mut s: Snapshot) {
+    let staged: Vec<File> = []
+    let unstaged: Vec<File> = []
+    let conflicted: Vec<File> = []
+    let records = text.split("\0")
+    let saw_ab = false
+    let i: u64 = 0
+    while i < records.len() {
+        let r = records[i].clone()
+        i += 1
+        if r.starts_with("# ") {
+            if r.starts_with("# branch.ab ") { saw_ab = true }
+            parse_branch(r[2..].clone(), mut s)
+        } else if r.starts_with("? ") {
+            unstaged.push(File { path: r[2..].clone(), status: '?', area: .Unstaged })
+        } else if r.starts_with("u ") {
+            let f = r.splitn(" ", 11)
+            if f.len() == 11 { conflicted.push(File { path: f[10].clone(), status: 'U', area: .Conflicted }) }
+        } else if r.starts_with("1 ") || r.starts_with("2 ") {
+            let renamed = r.starts_with("2 ")
+            let count: u64 = if renamed { 10 } else { 9 }
+            let f = r.splitn(" ", count)
+            let from = ""
+            if renamed && i < records.len() {
+                from = records[i].clone()
+                i += 1
+            }
+            if f.len() != count || f[1].len() != 2 { continue }
+            let path = f[count - 1].clone()
+            let index = f[1].byte(0)
+            let tree = f[1].byte(1)
+            if index != '.' { staged.push(File { path: path.clone(), from: from.clone(), status: index, area: .Staged }) }
+            if tree != '.' { unstaged.push(File { path, from: if index == '.' { from } else { "" }, status: tree, area: .Unstaged }) }
+        }
+    }
+    // git counts commits against an upstream only while the remote branch exists.
+    if !saw_ab { s.upstream = "" }
+    s.files = conflicted
+    s.files.append_move(move unstaged)
+    s.files.append_move(move staged)
+}
+
+priv fn parse_branch(line: str, mut s: Snapshot) {
+    let f = line.split(" ")
+    if f.len() < 2 { return }
+    match f[0] {
+        "branch.oid" => s.head = f[1].clone(),
+        "branch.head" => s.branch = f[1].clone(),
+        "branch.upstream" => s.upstream = f[1].clone(),
+        "branch.ab" => if f.len() == 3 {
+            s.to_push = std.num.parse_u64(f[1][1..]) ?? 0
+            s.to_pull = std.num.parse_u64(f[2][1..]) ?? 0
+        },
+        _ => (),
+    }
+}
+
+/// Reads `git rev-list --header`: raw commit objects, each after its hash and before a NUL.
+pub fn parse_commits(text: str) -> Vec<Commit> {
+    let out: Vec<Commit> = []
+    for record in text.split("\0") {
+        let lines = record.split("\n")
+        if lines.len() < 2 || lines[0].len() < 40 { continue }
+        let c = Commit { hash: lines[0].clone() }
+        let i: u64 = 1
+        while i < lines.len() && lines[i].len() > 0 {
+            let line = lines[i].clone()
+            i += 1
+            if line.starts_with("parent ") {
+                c.parents += 1
+            } else if line.starts_with("author ") {
+                parse_author(line[7..], mut c)
+            } else if line.starts_with("gpgsig") {
+                c.signature = .Signed
+            }
+        }
+        while i < lines.len() && lines[i].trim().len() == 0 { i += 1 }
+        if i < lines.len() { c.subject = lines[i].trim().clone() }
+        out.push(c)
+    }
+    out
+}
+
+priv fn parse_author(line: str, mut c: Commit) {
+    let mail = line.find(" <") ?? line.len()
+    c.author = line[0..mail].clone()
+    let close = line.rfind("> ") ?? return
+    let stop = std.text.find_byte_in(line, close + 2, line.len(), ' ')
+    c.time = std.num.parse_u64(line[close + 2..stop]) ?? 0
+}
+
+/// Parses `git stash list --format=%gd%x00%gs`.
+pub fn parse_stashes(text: str) -> Vec<Stash> {
+    let out: Vec<Stash> = []
+    for line in text.split("\n") {
+        if line.len() == 0 { continue }
+        let f = line.splitn("\0", 2)
+        if f.len() == 2 { out.push(Stash { ref_name: f[0].clone(), subject: f[1].clone() }) }
+    }
+    out
+}
+
+/// The base branch among `git for-each-ref --format='%(refname) %(symref)'`. A fork's `upstream`
+/// remote comes before `origin`, and a remote's HEAD before the names it usually has.
+pub fn pick_base(refs: str) -> str {
+    for remote in ["upstream", "origin"] {
+        let prefix = "refs/remotes/$remote/"
+        for want in ["HEAD", "main", "master"] {
+            for line in refs.split("\n") {
+                let f = line.split(" ")
+                if f[0] != "$prefix$want" { continue }
+                if want != "HEAD" { return "$remote/$want" }
+                if f.len() > 1 && f[1].starts_with(prefix) { return f[1][13..].clone() }
+            }
+        }
+    }
+    ""
+}
+
+/// The conflicting paths in `git merge-tree --write-tree --name-only --no-messages`, which come
+/// after the tree's hash.
+pub fn parse_conflicts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.split("\n")
+    for i in 1..std.num.max<u64>(lines.len(), 1) {
+        if lines[i].len() > 0 { out.push(lines[i].clone()) }
+    }
+    out
+}
+
+/// Notes what `git log --format='%H %G?'` said about each signature.
+pub fn apply_checks(text: str, mut s: Snapshot) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..s.commits.len() { at.insert(s.commits[i].hash.clone(), i) }
+    for line in text.split("\n") {
+        let f = line.split(" ")
+        if f.len() != 2 { continue }
+        if (try at.get(f[0])) is .Ok(i) {
+            match f[1] {
+                "G" | "U" => s.commits[i].signature = .Good,
+                "B" | "R" => s.commits[i].signature = .Bad,
+                _ => (),
+            }
+        }
+    }
+}
+
+priv fn hashes(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for line in text.split("\n") { if line.len() > 0 { let _ = out.insert(line.clone()) } }
+    out
+}
+
+pub fn command(cwd: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.cwd = cwd.clone()
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// The command whose program is `argv[0]`.
+pub fn program(cwd: str, argv: Vec<str>) -> std.sys.Command {
+    // These variables would win over the editors that `argv` sets.
+    let sets = argv.find_index({ w => w.starts_with("core.editor=") || w.starts_with("sequence.editor=") }) is .Some(_)
+    let words: Vec<str> = if sets { ["/usr/bin/env", "-u", "GIT_EDITOR", "-u", "GIT_SEQUENCE_EDITOR"] } else { [] }
+    for a in argv { words.push(a.clone()) }
+    let cmd = std.sys.command(words[0])
+    cmd.cwd = cwd.clone()
+    for a in words[1..] { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// What git wrote, whatever its exit status. `git diff --no-index` exits 1 when files differ.
+pub fn stdout_of(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    if (try std.sys.Process.run_status(command(cwd, args))) is .Ok(out) { out.stdout } else { "" }
+}
+
+/// What a file holds at `rev:path`, as it would be checked out. Empty when it isn't there.
+pub fn file_at(root: str, spec: str) -> Vec<u8> needs { std.sys.Process } {
+    try {
+        let out = std.sys.run_bytes(command(root, ["cat-file", "--filters", "$spec"]), LARGEST_FILE)?
+        if out.status is .Code { code } && code == 0 && !out.truncated { out.stdout.clone() } else { [] }
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+/// Runs git and answers what it complained about when it failed.
+pub fn attempt(cwd: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    try {
+        let _ = std.sys.Process.run(command(cwd, args))?
+        .None
+    } catch {
+        std.sys.Nonzero { output } => .Some(output.stderr.trim().clone()),
+        std.sys.IoError { kind, .. } => .Some("could not run git: $kind"),
+    }
+}
+
+priv fn batch(cwd: str, all: Vec<Vec<str>>) -> Vec<str> needs { std.sys.Process } {
+    let cmds: Vec<std.sys.Command> = []
+    for args in all { cmds.push(command(cwd, args)) }
+    let out: Vec<str> = []
+    let done = (try std.sys.run_batch(cmds, 6)).ok() ?? []
+    for o in done { out.push(o.stdout.clone()) }
+    while out.len() < all.len() { out.push("") }
+    out
+}
+
+/// The local name of a remote branch such as `origin/main`.
+pub fn local_name(remote_branch: str) -> str {
+    let slash = remote_branch.find("/") ?? return remote_branch.clone()
+    remote_branch[slash + 1..].clone()
+}
+
+/// What a pull request says about its branch: the branch it goes into, and where it comes from.
+pub struct Hint {
+    pub base: str = ""
+    pub name: str = ""
+    pub head: str = ""
+    /// How many commits to read.
+    pub depth: u64 = HISTORY
+    /// Cached `merge-tree` result for `(head, base_oid)` so refreshes that only touch files skip it.
+    pub conflicts_key: str = ""
+    pub conflicts: Vec<str> = []
+    /// Whether `load` computes merge conflicts synchronously.
+    pub check_conflicts: bool = true
+}
+
+priv fn ref_oid(remotes: str, heads: str, name: str) -> str {
+    if name.len() == 0 { return "" }
+    let local = "refs/heads/$name"
+    for line in heads.split("\n") {
+        let f = line.splitn(" ", 2)
+        if f.len() == 2 && f[1] == local { return f[0].clone() }
+    }
+    let remote = "refs/remotes/$name"
+    for line in remotes.split("\n") {
+        let f = line.split(" ")
+        if f.len() >= 3 && (f[0] == remote || f[1] == remote) { return f[2].clone() }
+    }
+    ""
+}
+
+/// Finds the stack this branch is in and what the branch is based on. `hint` is the base of its
+/// pull request, for a branch that `gh stack` doesn't know.
+priv fn place(mut s: Snapshot, hint: str) needs { std.sys.Process, std.sys.Fs } {
+    s.base = s.trunk.clone()
+    let catalog = std.sys.Fs.read_text("${s.common_dir}/gh-stack") ?? ""
+    s.stack = hotfoot.stack.find(catalog, s.branch)
+    if s.stack is .Some(stack) {
+        let below = stack.below(stack.index_of(s.branch) ?? 0)
+        if s.trunk.len() == 0 || below != local_name(s.trunk) { s.base = below }
+    } else if hint.len() > 0 && stdout_of(s.root, ["rev-parse", "--verify", "--quiet", "$hint"]).len() > 0 {
+        s.base = hint.clone()
+    }
+}
+
+/// Reads the repository that holds `cwd`, or `None` outside one.
+pub fn load(cwd: str, hint: Hint = Hint {}) -> Option<Snapshot> needs { std.sys.Process, std.sys.Fs } {
+    let s = Snapshot {}
+    let first = batch(cwd, [
+        ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"],
+        [OPTIONAL_LOCKS, "status", "--porcelain=v2", "--branch", "--show-stash", "-z", "--untracked-files=all"],
+        ["rev-list", "--header", "-n", "${hint.depth}", "HEAD"],
+        ["for-each-ref", "--format=%(refname) %(symref) %(objectname)", "refs/remotes/*/HEAD", "refs/remotes/*/main", "refs/remotes/*/master"],
+        ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"],
+        ["config", "--get-regexp", "^(core\\.editor|user\\.email|commit\\.gpgsign|hotfoot\\.(motion|icons|theme)|merge\\..*\\.driver)$$"],
+        ["stash", "list", "--format=%gd%x00%gs"],
+    ])
+    let dirs = first[0].split("\n")
+    if dirs.len() < 3 { return .None }
+    s.root = dirs[0].clone()
+    s.git_dir = dirs[1].clone()
+    s.common_dir = dirs[2].clone()
+    s.status_text = first[1].clone()
+    parse_status(first[1], mut s)
+    s.commits = parse_commits(first[2])
+    s.stashes = parse_stashes(first[6])
+    s.trunk = pick_base(first[3])
+    // The last value of a setting is the one that counts.
+    let merge_lines: Vec<str> = []
+    for line in first[5].split("\n") {
+        let f = line.splitn(" ", 2)
+        if f.len() == 2 && f[0] == "core.editor" { s.editor = f[1].trim().clone() }
+        if f.len() == 2 && f[0] == "user.email" { s.me = f[1].trim().clone() }
+        // git takes a setting without a value for true.
+        if f[0] == "commit.gpgsign" { s.signs = f.len() < 2 || !off(f[1]) }
+        if f.len() == 2 && f[0] == "hotfoot.motion" { s.motion = !off(f[1]) }
+        if f.len() == 2 && f[0] == "hotfoot.icons" { s.icons = !off(f[1]) }
+        if f.len() == 2 && f[0] == "hotfoot.theme" { s.theme = f[1].trim().clone() }
+        if f.len() == 2 && f[0].starts_with("merge.") { merge_lines.push(line.clone()) }
+    }
+    s.merge_config = std.text.join(merge_lines, "\n")
+    s.operation = operation(s.git_dir)
+    if s.operation == .Rebase {
+        let name = std.sys.Fs.read_text("${s.git_dir}/rebase-merge/head-name") ?? (std.sys.Fs.read_text("${s.git_dir}/rebase-apply/head-name") ?? "")
+        if name.starts_with("refs/heads/") { s.branch = name[11..].trim().clone() }
+        s.stacking = exists("${s.common_dir}/gh-stack-rebase-state")
+        let (at, of) = rebase_progress(std.sys.Fs.read_text("${s.git_dir}/rebase-merge/done") ?? "", std.sys.Fs.read_text("${s.git_dir}/rebase-merge/git-rebase-todo") ?? "")
+        s.at = at
+        s.of = of
+    }
+    place(mut s, hint.base)
+    // `gh pr checkout` follows a fork by its address, which git keeps no remote branch for.
+    if s.upstream.len() == 0 && hint.head.len() > 0 && s.branch != "(detached)" {
+        s.upstream = hint.name.clone()
+        s.unfetched = stdout_of(s.root, ["cat-file", "-t", "${hint.head}"]).trim() != "commit"
+        if !s.unfetched { s.upstream_head = hint.head.clone() }
+    }
+
+    let upstream = if s.upstream_head.len() > 0 { s.upstream_head.clone() } else if s.upstream.len() > 0 && !s.unfetched { s.upstream.clone() } else { s.base.clone() }
+    let base = if s.base.len() > 0 { s.base.clone() } else { upstream.clone() }
+    if base.len() == 0 {
+        for i in 0..s.commits.len() {
+            s.commits[i].ahead = true
+            s.commits[i].unpushed = true
+        }
+        return .Some(s)
+    }
+    s.base_oid = ref_oid(first[3], first[4], base)
+    let conflict_key = if s.operation == .None && s.head.len() >= 40 && s.base_oid.len() >= 40 {
+        "${s.head}\0${s.base_oid}\0${s.merge_config}"
+    } else {
+        ""
+    }
+    let reuse_conflicts = conflict_key.len() > 0 && conflict_key == hint.conflicts_key
+    // merge-tree names files relative to where it runs.
+    let asks: Vec<Vec<str>> = [
+        ["rev-list", "-n", "${hint.depth}", "$base..HEAD"],
+        ["rev-list", "-n", "${hint.depth}", "$upstream..HEAD"],
+        ["rev-list", "--count", "HEAD..$base"],
+        ["rev-list", "-n", "${hint.depth}", "$base..HEAD", "--not", "--remotes"],
+    ]
+    let merge_at: Option<u64> = if reuse_conflicts || !hint.check_conflicts { .None } else {
+        asks.push(["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", base])
+        .Some(asks.len() - 1)
+    }
+    let followed = s.upstream_head.len() > 0
+    let follow_at = asks.len()
+    if followed {
+        asks.push(["rev-list", "--count", "${s.upstream_head}..HEAD"])
+        asks.push(["rev-list", "--count", "HEAD..${s.upstream_head}"])
+    }
+    let coming = asks.len()
+    // The counts for a followed commit aren't known yet.
+    let apart = !s.unfetched && (followed || (s.to_pull > 0 && s.to_pull + s.to_push <= MOST_COMPARED))
+    if apart {
+        for ask in rewritten_asks(upstream) { asks.push(ask.clone()) }
+    } else if s.to_pull > 0 && !s.unfetched {
+        asks.push(["log", "-n", "$MOST_INCOMING", "--format=%s", "HEAD..$upstream"])
+    }
+    let fixed = asks.len()
+    if s.stack is .Some(stack) {
+        for i in 0..stack.branches.len() {
+            let below = stack.below(i)
+            if s.trunk.len() > 0 && below == local_name(s.trunk) { below = s.trunk.clone() }
+            asks.push(["rev-list", "--count", "${stack.branches[i].branch}..$below"])
+        }
+    }
+    let second = batch(s.root, asks)
+    let ahead = hashes(second[0])
+    let unpushed = hashes(second[1])
+    let nowhere = hashes(second[3])
+    for i in 0..s.commits.len() {
+        s.commits[i].ahead = ahead.contains(s.commits[i].hash)
+        s.commits[i].unpushed = unpushed.contains(s.commits[i].hash)
+        s.commits[i].afar = s.commits[i].ahead && !nowhere.contains(s.commits[i].hash)
+    }
+    find_under(mut s, first[4])
+    find_afar(mut s, first[4])
+    if apart {
+        compare(mut s, Sides { theirs: second[coming].clone(), ours: second[coming + 1].clone(), marks: second[coming + 2].clone(), past: reflog(s.common_dir, s.branch) })
+    } else if fixed > coming {
+        s.rewritten.theirs = s.to_pull
+        for line in second[coming].split("\n") {
+            if line.len() > 0 { s.incoming.push(Incoming { subject: line.clone() }) }
+        }
+    }
+    if followed {
+        s.to_push = std.num.parse_u64(second[follow_at].trim()) ?? 0
+        s.to_pull = std.num.parse_u64(second[follow_at + 1].trim()) ?? 0
+    }
+    s.behind_base = std.num.parse_u64(second[2].trim()) ?? 0
+    if merge_at is .Some(m) {
+        s.conflicts = parse_conflicts(second[m])
+        s.conflicts_known = true
+    } else if reuse_conflicts {
+        s.conflicts = hint.conflicts.clone()
+        s.conflicts_known = true
+    }
+    if s.stack is .Some(stack) {
+        let seen = stack.clone()
+        for i in 0..seen.branches.len() {
+            seen.branches[i].stale = !seen.branches[i].merged() && (std.num.parse_u64(second[fixed + i].trim()) ?? 0) > 0
+        }
+        s.stack = .Some(seen)
+    }
+    .Some(s)
+}
+
+/// Finds the branches between this one and its base. `refs` has a hash and a ref on each line.
+priv fn find_under(mut s: Snapshot, refs: str) needs { std.sys.Process, std.sys.Fs } {
+    let main = local_name(s.trunk)
+    if s.operation != .None || s.trunk.len() == 0 || s.branch == "(detached)" || s.branch == main { return }
+    let own: Set<str> = Set.new()
+    let merges = false
+    for c in s.commits { if c.ahead { let _ = own.insert(c.hash.clone()); if c.parents > 1 { merges = true } } }
+    let there: Vec<(str, str, u64)> = []
+    for line in refs.split("\n") {
+        let f = line.splitn(" ", 2)
+        if f.len() != 2 || !own.contains(f[0]) || !f[1].starts_with("refs/heads/") { continue }
+        let name = f[1][11..].clone()
+        let stacked = s.stack is .Some(stack) && stack.index_of(name) is .Some(_)
+        if name != s.branch && name != main && !stacked { there.push((f[0].clone(), name.clone(), created(s.common_dir, name))) }
+    }
+    if there.len() == 0 { return }
+    // A branch that was merged into this one is not under it.
+    let line = if merges { hashes(stdout_of(s.root, ["rev-list", "--first-parent", "-n", "${s.commits.len()}", "HEAD"])) } else { own }
+    let mine = created(s.common_dir, s.branch)
+    for i in 0..s.commits.len() {
+        if !line.contains(s.commits[i].hash) { continue }
+        let here: Vec<(str, u64)> = []
+        for (hash, name, at) in there {
+            // At the same commit, only an older branch can be what this one started from.
+            // In a stack that is known already.
+            if hash == s.commits[i].hash && (i > 0 || (s.stack is .None && at != UNKNOWN && at <= mine)) { here.push((name.clone(), at)) }
+        }
+        here.sort_by { a, b => a.1.cmp(b.1) }
+        for k in 0..here.len() { s.under.push(Under { branch: here[k].0.clone(), at: i, first: k == 0 }) }
+    }
+}
+
+/// Finds the remote branches that end at a commit of this branch. `refs` is as for `find_under`.
+priv fn find_afar(mut s: Snapshot, refs: str) needs { std.sys.Process } {
+    if s.operation != .None { return }
+    let at: Map<str, u64> = Map.new()
+    let merges = false
+    for i in 0..s.commits.len() { if s.commits[i].ahead { at.insert(s.commits[i].hash.clone(), i); if s.commits[i].parents > 1 { merges = true } } }
+    let heads: Set<str> = Set.new()
+    let found: Vec<Afar> = []
+    for line in refs.split("\n") {
+        let f = line.splitn(" ", 2)
+        if f.len() != 2 { continue }
+        if f[1].starts_with("refs/heads/") { let _ = heads.insert(f[1][11..].clone()); continue }
+        if !f[1].starts_with("refs/remotes/") || f[1].ends_with("/HEAD") { continue }
+        if at.lookup(f[0]) is .Some(i) { found.push(Afar { name: f[1][13..].clone(), at: i, local: false }) }
+    }
+    if found.len() == 0 { return }
+    // A branch that was merged into this one ends beside it, not in it.
+    let line = if merges { hashes(stdout_of(s.root, ["rev-list", "--first-parent", "-n", "${s.commits.len()}", "HEAD"])) } else { Set.new() }
+    for i in 0..s.commits.len() {
+        for f in found {
+            if f.at != i || (merges && !line.contains(s.commits[i].hash)) { continue }
+            s.on_remote.push(Afar { name: f.name.clone(), at: i, local: heads.contains(local_name(f.name)) })
+        }
+    }
+}
+
+/// Whether git takes a setting for false.
+priv fn off(value: str) -> bool { value == "false" || value == "off" || value == "no" || value == "0" }
+
+const MOST_INCOMING: u64 = 20
+const UNKNOWN: u64 = 0xffff_ffff_ffff_ffff
+
+/// When a branch was created, in seconds, by the first line of its reflog.
+priv fn created(common_dir: str, branch: str) -> u64 needs { std.sys.Fs } {
+    let log = std.sys.Fs.read_text("$common_dir/logs/refs/heads/$branch") ?? return UNKNOWN
+    let end = log.find("\n") ?? log.len()
+    let from = log[0..end].find("> ") ?? return UNKNOWN
+    let rest = log[from + 2..end].clone()
+    let stop = rest.find(" ") ?? rest.len()
+    std.num.parse_u64(rest[0..stop]) ?? UNKNOWN
+}
+
+/// Which commit a rebase is at, and how many it goes through, from the lists of what is done and to do.
+pub fn rebase_progress(done: str, todo: str) -> (u64, u64) {
+    let at = commits_in(done)
+    (at, at + commits_in(todo))
+}
+
+priv fn commits_in(todo: str) -> u64 {
+    let n: u64 = 0
+    for line in todo.split("\n") { if line.split(" ")[0] is "pick" | "reword" | "edit" | "squash" | "fixup" | "merge" { n += 1 } }
+    n
+}
+
+priv fn operation(git_dir: str) -> Operation needs { std.sys.Fs } {
+    if exists("$git_dir/rebase-merge") || exists("$git_dir/rebase-apply") { return .Rebase }
+    if exists("$git_dir/MERGE_HEAD") { return .Merge }
+    if exists("$git_dir/CHERRY_PICK_HEAD") { return .CherryPick }
+    .None
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}

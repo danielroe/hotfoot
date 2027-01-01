@@ -1,0 +1,1563 @@
+/// One repository on screen: what is selected, what a key does, and what to run next.
+namespace hotfoot.app
+
+const LARGEST_DIFF: u64 = 4_000_000
+const SCROLL: i64 = 3
+const TAB: u32 = 9
+const ENTER: u32 = 13
+const ESCAPE: u32 = 27
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Changes, Diff }
+
+@derive(Copy, Eq, Show)
+pub enum Entry { File(u64), Dir(u64), Stashes, Stash(u64), Commit(u64), Branch(u64), Pull }
+
+/// A row of the Changes pane.
+pub enum Line { Blank, Heading(str), Item(u64), Incoming(u64), Ghost(u64) }
+
+/// A command to run, and the word that stands for what it writes in the commands after it.
+pub struct Step {
+    pub task: Task
+    pub argv: Vec<str>
+    pub capture: str = ""
+}
+
+pub enum Question { Discard, Sign, Undo(Past), Run { steps: Vec<Step>, done: str } }
+
+/// What a line of text is for.
+pub enum Purpose { Commit { all: bool }, Reword(str), StackBranch, Split { hash: str, before: bool }, Stash, Search(Pane) }
+
+pub enum Menu { Rewrite(str), Stack, NewStack(Vec<(str, bool)>), Progress, PushCommit(str), Split(str), Merge, Fork, Pull, Stash(u64) }
+
+pub enum Picking { Switch, Push { commit: str, alone: bool }, FirstPush, Author { hash: str, all: bool }, Transfer { hash: str, keep: bool } }
+
+pub enum Mode {
+    Browse
+    Help
+    Ask { label: str, input: hotfoot.input.Input, purpose: Purpose }
+    Menu { title: str, choices: Vec<hotfoot.pick.Choice>, menu: Menu }
+    Pick { picker: hotfoot.pick.Picker, picking: Picking }
+    /// Changing the diff line at `row`, or adding one below it.
+    Edit { input: hotfoot.input.Input, row: u64, below: bool }
+    Confirm { question: Question, text: str }
+    /// Moving a commit through the list. `slot` counts the rows above it.
+    Carry { hash: str, slot: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Task { Commit, Amend, Sign, Fetch, Pull, Rebase, Push, PickOnto, WhoAmI, Fork, Stack, Split, Uncommit, Transfer, Checkout, Browse, Verify, PullRequest, PullList, StackView, Merging, Merge, Show, Past, Popup, Title, Rex, MergeTree, Poll, Stash, CheckLog, Belong }
+
+/// What the caller has to do after a key.
+pub enum Effect {
+    None
+    Quit
+    Focus(Pane)
+    Open { path: str, line: u64 }
+    /// A command that needs the terminal to itself.
+    Shell { label: str, argv: Vec<str> }
+    /// Show the worktree in this directory instead.
+    Go(str)
+    Run { task: Task, argv: Vec<str> }
+}
+
+pub struct App {
+    pub cwd: str
+    pub repo: hotfoot.repo.Snapshot = hotfoot.repo.Snapshot {}
+    pub found: bool = false
+    pub entries: Vec<Entry> = []
+    pub lines: Vec<Line> = []
+    pub cursor: u64 = 0
+    pub top: u64 = 0
+    pub diff: hotfoot.diff.Diff = hotfoot.diff.Diff {}
+    pub diff_cursor: u64 = 0
+    pub diff_top: u64 = 0
+    /// The other end of the lines being selected in the diff.
+    pub mark: Option<u64> = .None
+    /// The diff rows set aside with `x`. Empty when there are none.
+    pub marked: Vec<bool> = []
+    /// The changed images in the diff, and where the last pane that was drawn wants them.
+    pub pictures: Vec<hotfoot.picture.Pair> = []
+    pub placed: Vec<hotfoot.picture.Placement> = []
+    pub cell: hotfoot.picture.Cell = hotfoot.picture.Cell {}
+    /// Whether the terminal can show images.
+    pub graphics: bool = false
+    /// Terminal colour depth, used to pick the active palette.
+    pub color_depth: std.sys.ColorDepth = .Truecolor
+    /// Rows each pane can show, set when it is drawn.
+    pub height: u64 = 20
+    /// The rows above the list, which depend on what there is to say about the branch.
+    pub header: u64 = 2
+    pub diff_height: u64 = 20
+    pub diff_width: u64 = 80
+    pub mode: Mode = .Browse
+    /// Whether the panes have titles that say what is in them.
+    pub titled: bool = false
+    pub title_rows: u64 = 2
+    /// Whether Rex can ask questions in its own popup, and how far the current one got.
+    pub popups: bool = false
+    pub popup: Popup = .Ready
+    /// Why the last question had no popup.
+    pub no_popup: str = ""
+    /// The open pull requests GitHub last listed, for the branch picker.
+    pub pulls: Vec<hotfoot.pick.Item> = []
+    pub asked_pulls: bool = false
+    pub wanted: hotfoot.editor.Wanted = hotfoot.editor.Wanted {}
+    /// The folders of changed files, those that are folded, and where each file is.
+    pub dirs: Vec<Dir> = []
+    pub folded: Set<str>
+    pub flat: bool = false
+    /// The stashes are listed, and not only counted.
+    pub stashes_open: bool = false
+    pub nests: Vec<Nest> = []
+    pub motion: Motion = Motion {}
+    /// How many commits to read, and the newest commit when more were asked for.
+    pub depth: u64 = hotfoot.repo.HISTORY
+    pub past_of: str = ""
+    /// The first row of the help that is on screen.
+    pub help_top: u64 = 0
+    /// The commits of the branch when it was last read, by author and subject.
+    pub known: Set<str>
+    pub known_branch: str = ""
+    /// The pane that the last key was pressed in, where questions are asked.
+    pub pane: Pane = .Changes
+    pub message: str = ""
+    pub failed: bool = false
+    /// The task that `message` is about, once it has succeeded.
+    pub after: Option<Task> = .None
+    /// The last action can be undone.
+    pub undoable: bool = false
+    /// The commits that go if the question on screen is answered with yes.
+    pub fading: Vec<str> = []
+    /// Messages that aren't in a commit yet, and which of them is being used.
+    pub drafts: Map<str, str>
+    pub sent: str = ""
+    /// The files that the output of a failed command names.
+    pub places: Vec<Place> = []
+    pub belong: Belong = Belong {}
+    /// Nobody can see the panes, and the commits that came meanwhile, by author and subject.
+    pub away: bool = false
+    pub unseen: Set<str>
+    /// The repository is being read after something that was done here.
+    pub acted: bool = false
+    /// The last task ended while nobody could see that.
+    pub owed: bool = false
+    pub waits_for_key: bool = false
+    pub key: KeyWatch = KeyWatch {}
+    /// What the terminal was last told.
+    pub reported: str = ""
+    /// None of the remotes is on GitHub.
+    pub off_github: bool = false
+    /// The task in progress, for the footer.
+    pub busy: Option<Task> = .None
+    /// The open pull request of this branch, once GitHub has been asked.
+    pub pull_request: Option<PullRequest> = .None
+    /// Check rows mapped to their diff row indices when viewing the pull request.
+    pub pr_checks: Vec<(u64, Check)> = []
+    /// The branches that GitHub and `gh stack` were last asked about.
+    pub asked_pull: str = ""
+    /// When GitHub last answered, and how many ways of finding the pull request have failed.
+    pub pull_at: u64 = 0
+    pub pull_for: str = ""
+    pub pull_try: u64 = 0
+    /// When GitHub last said how the pull request can be merged.
+    pub merging_at: u64 = 0
+    /// The commit last pushed to a pull request, and the one that GitHub named before.
+    pub pushed: str = ""
+    pub pushed_over: str = ""
+    /// The branch that goes to a fork, while that is being settled.
+    pub forking: Forking = Forking {}
+    /// The command in progress.
+    pub running: Vec<str> = []
+    /// GitHub still names an older commit than the one pushed, and since when.
+    pub stale: bool = false
+    pub stale_since: u64 = 0
+    /// When the pull request got its last commit, and how many checks the one before had.
+    pub renewed_at: u64 = 0
+    pub expected: u64 = 0
+    /// When a page for a new pull request was opened.
+    pub opened_at: u64 = 0
+    pub asked_stack: str = ""
+    /// What to run after the current task, and what to say at the end.
+    pub queue: Vec<Step> = []
+    pub done: str = ""
+    pub capturing: str = ""
+    /// Where the branches were before the current action.
+    pub before: Option<Before> = .None
+    pub now: u64 = 0
+    /// When the repository was last read, on the monotonic clock.
+    pub read_at: u64 = 0
+    /// Goes up whenever what is on screen may have changed.
+    pub rev: u64 = 1
+    priv shown: str = ""
+    /// The selection has moved and its diff is still to come. `fetching` is what was last asked for.
+    priv loading: bool = false
+    priv fetching: str = ""
+    /// Who wrote the commit on screen and why.
+    priv about: str = ""
+    /// What git said about commits that were shown, by hash.
+    priv seen: Map<str, str>
+    priv seen_bytes: u64 = 0
+    /// The diff pane holds what a failed command said, until the selection moves.
+    priv holding: bool = false
+    pub diff_text: str = ""
+    pub search: Search = Search {}
+    /// The file whose conflicts are in the diff pane, as it was read, or empty.
+    pub clash_text: str = ""
+    /// Something in the repository has changed since it was last looked at.
+    pub stirred: bool = false
+    /// Whether a background status poll is pending.
+    pub poll_due: bool = false
+    priv diff_stamp: str = ""
+    priv stash_stamp: str = ""
+    priv status_text: str = ""
+    priv checked: Map<str, hotfoot.repo.Signature>
+    priv conflicts_key: str = ""
+    priv conflicts_asking: str = ""
+    priv temp_files: Vec<str> = []
+    priv temp_seq: u64 = 0
+}
+
+pub fn App.new(cwd: str) -> App { App { cwd: cwd.clone(), checked: Map.new(), seen: Map.new(), folded: Set.new(), known: Set.new(), drafts: Map.new(), unseen: Set.new() } }
+
+pub fn Task.name(t: Task) -> str {
+    match t {
+        .Commit => "commit",
+        .Amend => "amend",
+        .Sign => "signing",
+        .Fetch => "fetch",
+        .Pull => "pull",
+        .Rebase => "rebase",
+        .Push => "push",
+        .PickOnto => "copying the commit",
+        .WhoAmI => "question to GitHub",
+        .Fork => "fork",
+        .Stack => "gh stack",
+        .Split => "split",
+        .Uncommit => "uncommit",
+        .PullRequest | .PullList => "pull request",
+        .Checkout => "checkout",
+        .Browse => "browser",
+        .StackView => "stack",
+        .Merging => "pull request",
+        .Merge => "merge",
+        .Popup => "question",
+        .Show => "diff",
+        .Past => "history",
+        .Transfer => "move",
+        .Verify => "signature check",
+        .Title => "title",
+        .Rex => "Rex",
+        .MergeTree => "conflict check",
+        .Poll => "status",
+        .Stash => "stash",
+        .CheckLog => "check log",
+        .Belong => "search for where the lines belong",
+    }
+}
+
+pub fn App.palette(a: App) -> hotfoot.theme.Palette {
+    hotfoot.theme.palette(hotfoot.theme.resolve(a.repo.theme, a.color_depth))
+}
+
+pub fn App.say(mut a: App, text: str) {
+    a.message = text.clone()
+    a.failed = false
+    a.after = .None
+    a.rev += 1
+}
+
+pub fn App.complain(mut a: App, text: str) {
+    a.message = text.clone()
+    a.failed = true
+    a.after = .None
+    a.rev += 1
+}
+
+pub fn App.selected(a: App) -> Option<Entry> {
+    if a.cursor < a.entries.len() { .Some(a.entries[a.cursor]) } else { .None }
+}
+
+/// What stays the same about an entry when the repository is read again.
+priv fn identity(a: App, e: Entry) -> str {
+    match e {
+        .File(i) => "${a.repo.files[i].area}:${a.repo.files[i].path}",
+        .Dir(i) => "dir:${a.dirs[i].area}:${a.dirs[i].path}",
+        .Stashes => "stashes",
+        .Stash(i) => "stash:${a.repo.stashes[i].ref_name}",
+        .Commit(i) => a.repo.commits[i].hash.clone(),
+        .Branch(i) => "branch:${a.stack_branch(i)}",
+        .Pull => "pull",
+    }
+}
+
+pub fn App.stack_branch(a: App, i: u64) -> str {
+    if a.repo.stack is .Some(s) && i < s.branches.len() { s.branches[i].branch.clone() } else { "" }
+}
+
+/// Reads the repository again and keeps the selection where it was.
+pub fn App.refresh(mut a: App) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let was = if a.selected() is .Some(e) { identity(a, e) } else { "" }
+    a.read_at = std.sys.Clock.now()
+    a.now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    a.rev += 1
+    let .Some(repo) = hotfoot.repo.load(a.cwd, a.hint()) else {
+        a.found = false
+        return
+    }
+    if a.pull_request is .Some(_) && repo.branch != a.asked_pull {
+        a.pull_request = .None
+        repo = hotfoot.repo.load(a.cwd, hotfoot.repo.Hint { depth: a.depth }) ?? repo
+    }
+    a.found = true
+    let before = std.mem.replace(mut a.repo, repo)
+    a.status_text = a.repo.status_text.clone()
+    a.stash_stamp = a.current_stash_stamp()
+    if a.repo.conflicts_known {
+        a.conflicts_key = a.conflict_key()
+    } else if a.conflict_key() == a.conflicts_key && a.conflicts_key.len() > 0 {
+        a.repo.conflicts = before.conflicts.clone()
+        a.repo.conflicts_known = true
+    } else {
+        a.conflicts_asking = ""
+    }
+    if a.repo.operation == .None { a.clean_temps() }
+    a.conclude_edit()
+    for i in 0..a.repo.commits.len() {
+        if a.repo.commits[i].signature == .Signed && (try a.checked.get(a.repo.commits[i].hash)) is .Ok(s) {
+            a.repo.commits[i].signature = s
+        }
+    }
+    a.greet(before)
+    a.judge_checks()
+    a.arrange()
+    if was.len() == 0 { a.cursor = a.entries.find_index({ e => e is .File(_) | .Commit(_) }) ?? 0 }
+    for i in 0..a.entries.len() {
+        if identity(a, a.entries[i]) == was { a.cursor = i; break }
+    }
+    if a.cursor >= a.entries.len() { a.cursor = std.u64.saturating_sub(a.entries.len(), 1) }
+    a.shown = ""
+    a.show_selected()
+    a.acted = false
+}
+
+/// Lists the same things again and keeps the selection.
+pub fn App.rearrange(mut a: App) {
+    let was = if a.selected() is .Some(e) { identity(a, e) } else { "" }
+    a.arrange()
+    if a.entries.find_index({ e => identity(a, e) == was }) is .Some(i) { a.cursor = i }
+    if a.cursor >= a.entries.len() { a.cursor = std.u64.saturating_sub(a.entries.len(), 1) }
+    if a.selected() is .Some(e) && identity(a, e) != a.shown { a.loading = true }
+    a.rev += 1
+}
+
+/// The newest commit of this branch that is on its remote branch too, above any branch under this one.
+pub fn App.pushed_from(a: App) -> Option<u64> {
+    if a.repo.upstream.len() == 0 || a.repo.unfetched { return .None }
+    let end = if a.repo.under.len() > 0 { a.repo.under[0].at } else { a.repo.commits.len() }
+    for i in 0..end {
+        if !a.repo.commits[i].ahead { return .None }
+        if !a.repo.commits[i].unpushed { return .Some(i) }
+    }
+    .None
+}
+
+/// Lists the selectable entries and the rows between them.
+pub fn App.arrange(mut a: App) {
+    a.dirs.clear()
+    a.nests.clear()
+    for _ in a.repo.files { a.nests.push(Nest {}) }
+    a.entries.clear()
+    a.lines.clear()
+    if a.pull_request is .Some(_) && a.asked_pull == a.repo.branch {
+        a.lines.push(.Heading("Pull request"))
+        a.lines.push(.Item(a.entries.len()))
+        a.entries.push(.Pull)
+    }
+    if a.repo.stack is .Some(s) {
+        if a.lines.len() > 0 { a.lines.push(.Blank) }
+        a.lines.push(.Heading("Stack on ${s.trunk.branch}"))
+        for n in 0..s.branches.len() {
+            a.lines.push(.Item(a.entries.len()))
+            a.entries.push(.Branch(s.branches.len() - 1 - n))
+        }
+    }
+    for area in [hotfoot.repo.Area.Conflicted, .Unstaged, .Staged] {
+        let count: u64 = 0
+        for f in a.repo.files { if f.area == area { count += 1 } }
+        if count == 0 { continue }
+        let name = match area { .Conflicted => "Conflicts", .Unstaged => "Unstaged", .Staged => "Staged" }
+        if a.lines.len() > 0 { a.lines.push(.Blank) }
+        a.lines.push(.Heading("$name $count"))
+        a.arrange_files(area)
+    }
+    if a.repo.stashes.len() > 0 {
+        if a.lines.len() > 0 { a.lines.push(.Blank) }
+        a.lines.push(.Item(a.entries.len()))
+        a.entries.push(.Stashes)
+        for i in 0..if a.stashes_open { a.repo.stashes.len() } else { 0u64 } {
+            a.lines.push(.Item(a.entries.len()))
+            a.entries.push(.Stash(i))
+        }
+    }
+    if a.repo.incoming.len() > 0 {
+        if a.lines.len() > 0 { a.lines.push(.Blank) }
+        a.lines.push(.Heading("To pull ${a.repo.rewritten.theirs}"))
+        for i in 0..a.repo.incoming.len() { a.lines.push(.Incoming(i)) }
+    }
+    let ahead: Option<bool> = .None
+    let u: u64 = 0
+    let listed: u64 = 0
+    if a.mode is .Carry { hash, slot } {
+        listed = a.arrange_carried(hash, slot)
+        while u < a.repo.under.len() && a.repo.under[u].at < listed { u += 1 }
+    }
+    let pushed: Option<u64> = a.upstream_at()
+    for i in listed..a.repo.commits.len() {
+        let on_branch = a.repo.commits[i].ahead
+        let names: Vec<str> = []
+        while u < a.repo.under.len() && a.repo.under[u].at == i { names.push(a.repo.under[u].branch.clone()); u += 1 }
+        let far: Vec<str> = []
+        if pushed == .Some(i) && on_branch { far.push(a.repo.upstream.clone()) }
+        for r in a.repo.on_remote { if r.at == i && r.name != a.repo.upstream && !names.contains(hotfoot.repo.local_name(r.name)) { far.push(r.name.clone()) } }
+        if names.len() > 0 {
+            if a.lines.len() > 0 { a.lines.push(.Blank) }
+            if i == 0 { a.lines.push(.Heading("On this branch: no commits yet")); a.lines.push(.Blank) }
+            a.lines.push(.Heading("On ${std.text.join(names, ", ")}"))
+            ahead = .Some(on_branch)
+        } else if ahead != .Some(on_branch) {
+            ahead = .Some(on_branch)
+            if a.lines.len() > 0 { a.lines.push(.Blank) }
+            // This branch needs a name only beside the branches under it.
+            if far.len() > 0 { a.lines.push(.Heading(std.text.join(far, ", "))) }
+            else if !on_branch { a.lines.push(.Heading(if a.repo.base.len() > 0 { a.repo.base.clone() } else { "Commits" })) }
+            else if a.repo.under.len() > 0 { a.lines.push(.Heading("On this branch")) }
+        } else if far.len() > 0 {
+            a.lines.push(.Blank)
+            a.lines.push(.Heading(std.text.join(far, ", ")))
+        }
+        if i == 0 { for k in 0..a.motion.ghosts.len() { a.lines.push(.Ghost(k)) } }
+        a.lines.push(.Item(a.entries.len()))
+        a.entries.push(.Commit(i))
+    }
+}
+
+const DIFF: [str; 7] = ["-c", "core.quotePath=false", "--literal-pathspecs", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff"]
+
+priv fn diff_args(rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in DIFF { out.push(a.clone()) }
+    out.push("--src-prefix=a/")
+    out.push("--dst-prefix=b/")
+    for r in rest { out.push(r.clone()) }
+    out
+}
+
+priv fn read_diff(a: App, e: Entry) -> str needs { std.sys.Process } {
+    let args = show_args(a, e)
+    if args.len() == 0 { "" } else { hotfoot.repo.stdout_of(a.repo.root, args) }
+}
+
+/// What to ask git for to show `e`, or nothing.
+priv fn show_args(a: App, e: Entry) -> Vec<str> {
+    match e {
+        .Pull | .Stashes => [],
+        .File(i) => {
+            let path = a.repo.files[i].path.clone()
+            match a.repo.files[i].area {
+                .Conflicted => diff_args(["HEAD", "--", path]),
+                .Staged => if a.repo.files[i].from.len() > 0 {
+                    diff_args(["--cached", "--find-renames", "--", a.repo.files[i].from.clone(), path])
+                } else {
+                    diff_args(["--cached", "--", path])
+                },
+                .Unstaged => if a.repo.files[i].status == '?' {
+                    diff_args(["--no-index", "--", "/dev/null", path])
+                } else {
+                    diff_args(["--", path])
+                },
+            }
+        }
+        .Dir(i) => {
+            let paths = a.paths_in(a.dirs[i], false)
+            if paths.len() == 0 { return [] }
+            let args = diff_args(match a.dirs[i].area { .Conflicted => ["HEAD", "--"], .Staged => ["--cached", "--find-renames", "--"], .Unstaged => ["--"] })
+            args.append_move(paths)
+            args
+        }
+        .Stash(i) => [
+            // `git stash show` drops the prefixes given as arguments.
+            "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/",
+            "--no-optional-locks", "stash", "show", "-p", "--include-untracked", "--no-color", "--no-ext-diff", a.repo.stashes[i].ref_name.clone(),
+        ],
+        // Who wrote it and why, a zero byte, and the diff.
+        .Commit(i) => [
+            "-c", "core.quotePath=false", "show", "--no-color", "--no-ext-diff", "--first-parent", "--no-show-signature",
+            "--format=%an%n%ae%n%ad%n%B%x00", "--date=format:%e %b %Y %H:%M",
+            "--src-prefix=a/", "--dst-prefix=b/", a.repo.commits[i].hash.clone(),
+        ],
+        .Branch(i) => {
+            let .Some(s) = a.repo.stack else { return [] }
+            let below = s.below(i)
+            if below == hotfoot.repo.local_name(a.repo.trunk) { below = a.repo.trunk.clone() }
+            diff_args(["$below...${s.branches[i].branch}", "--"])
+        }
+    }
+}
+
+const MOST_PICTURES: u64 = 8
+
+/// Puts the two versions of each changed image under its name.
+priv fn App.load_pictures(mut a: App, e: Entry) needs { std.sys.Process, std.sys.Fs } {
+    let found = a.diff.images()
+    let n = found.len()
+    while n > 0 {
+        n -= 1
+        let (row, path, from) = (found[n].0, found[n].1.clone(), found[n].2.clone())
+        if a.pictures.len() >= MOST_PICTURES { continue }
+        let root = a.repo.root.clone()
+        let (old, new) = match e {
+            .File(i) => match a.repo.files[i].area {
+                .Staged => ("HEAD:$from", ":$path"),
+                _ => (":$from", ""),
+            },
+            .Commit(i) => ("${a.repo.commits[i].hash}^:$from", "${a.repo.commits[i].hash}:$path"),
+            _ => continue,
+        }
+        let after: Vec<u8> = if new.len() > 0 { hotfoot.repo.file_at(root, new) } else { std.sys.Fs.read("$root/$path") ?? [] }
+        let pair = hotfoot.picture.pair(hotfoot.repo.file_at(root, old), after)
+        // An SVG that can't be drawn still has its text.
+        if path.ends_with(".svg") && pair.old is .None && pair.new is .None { continue }
+        let rows: Vec<hotfoot.diff.Row> = [hotfoot.diff.Row { kind: .Note, text: pair.caption.clone() }]
+        pair.rows = pair.rows_in(std.u64.saturating_sub(a.diff_width, 5) / 2, a.cell)
+        for k in 0..pair.rows { rows.push(hotfoot.diff.Row { kind: .Picture, text: "", picture: .Some(hotfoot.diff.Slice { pair: a.pictures.len(), row: k }) }) }
+        let k = row + 1
+        while k < a.diff.rows.len() && a.diff.rows[k].kind == .Note {
+            if a.diff.rows[k].text.starts_with("Binary files") { a.diff.rows[k].text = "" }
+            k += 1
+        }
+        a.diff.insert_below(row, move rows)
+        a.pictures.push(pair)
+    }
+}
+
+/// Stands for the pull request where a diff's text would be.
+const PULL_SHOWN: str = "(pull request)"
+
+/// Loads the diff of the selected entry unless it is on screen already.
+pub fn App.show_selected(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    a.loading = false
+    let .Some(e) = a.selected() else {
+        a.diff = hotfoot.diff.Diff {}
+        a.shown = ""
+        return
+    }
+    let id = identity(a, e)
+    if id == a.shown && !a.holding { return }
+    if e is .Pull && a.pull_request is .Some(p) {
+        let stay = a.diff_text == PULL_SHOWN && !a.holding
+        let (row, top) = (a.diff_cursor, a.diff_top)
+        a.holding = false
+        a.set_diff("")
+        a.diff_text = PULL_SHOWN.clone()
+        let (rows, checks) = p.rows_with_checks()
+        a.diff.rows = rows
+        a.pr_checks = checks
+        a.shown = id
+        if stay {
+            a.diff_cursor = std.num.min<u64>(row, a.diff.rows.len() - 1)
+            a.diff_top = std.num.min<u64>(top, a.diff_cursor)
+        }
+        return
+    }
+    let text = if (try a.seen.get(id)) is .Ok(known) { known.clone() } else { read_diff(a, e) }
+    a.show_text(e, text)
+}
+
+/// Shows `said`, which is what git answered to `show_args`.
+priv fn App.show_text(mut a: App, e: Entry, said: str) needs { std.sys.Process, std.sys.Fs } {
+    let id = identity(a, e)
+    let same = a.diff_text.len() > 0 && a.shown == "" && !a.holding
+    a.holding = false
+    a.loading = false
+    a.shown = id.clone()
+    a.visit()
+    let text = said.clone()
+    let about = ""
+    if e is .Commit(_) {
+        a.keep_seen(id, said)
+        let end = said.find("\0") ?? said.len()
+        about = said[0..end].clone()
+        let from = std.num.min<u64>(end + 1, said.len())
+        while from < said.len() && said.byte(from) == '\n' { from += 1 }
+        text = said[from..].clone()
+    }
+    let parts = about.splitn("\n", 4)
+    let message = if parts.len() == 4 { parts[3].trim().clone() } else { "" }
+    let end = message.find("\n") ?? message.len()
+    // The title of the pane has the subject, if there is room for all of it beside the buttons.
+    let title_rows: u64 = if a.titled && end + 25 < a.diff_width { 1 } else { 2 }
+    if same && text == a.diff_text && about == a.about && title_rows == a.title_rows { return }
+    a.title_rows = title_rows
+    a.about = about.clone()
+    let prev_row = a.diff_cursor
+    let prev_top = a.diff_top
+    a.set_diff(text)
+    a.diff_stamp = a.entry_stamp(e)
+    if a.diff.rows.len() > 0 { a.load_pictures(e) }
+    if e is .File(i) && a.repo.files[i].area == .Conflicted {
+        a.show_clashes(i)
+        if a.diff.rows.len() == 0 { a.diff.rows = hotfoot.diff.note("Resolved. It is the same as in the last commit now.") }
+    }
+    if same {
+        a.diff_cursor = std.num.min<u64>(prev_row, std.u64.saturating_sub(a.diff.rows.len(), 1))
+        a.diff_top = std.num.min<u64>(prev_top, a.diff_cursor)
+    } else if e is .File(_) {
+        a.diff_cursor = a.diff.near(0)
+    }
+    if e is .Stashes { a.diff.rows = hotfoot.diff.note(a.stash_list()) }
+    if e is .Dir(_) && text.len() == 0 { a.diff.rows = hotfoot.diff.note("Every file in this folder is new") }
+    if e is .Commit(_) {
+        // The second row is drawn from what is known by then.
+        let rows: Vec<hotfoot.diff.Row> = []
+        if a.title_rows == 2 { rows.push(hotfoot.diff.Row { kind: .Note, text: message[0..end].clone() }) }
+        rows.push(hotfoot.diff.Row { kind: .Note, text: a.about_commit() })
+        let body = message[end..].trim().clone()
+        if body.len() > 0 {
+            rows.push(hotfoot.diff.Row { kind: .Note, text: "" })
+            rows.append_move(hotfoot.diff.note(body))
+        }
+        rows.push(hotfoot.diff.Row { kind: .Note, text: "" })
+        a.diff.prepend(move rows)
+    }
+}
+
+/// Whether the diff pane shows a commit, whose first `title_rows` rows are its subject and facts.
+pub fn App.shows_commit(a: App) -> bool { !a.holding && a.about.len() > 0 && a.diff.rows.len() > 1 && a.diff.rows[0].kind == .Note }
+
+/// The hash, signature and date of the commit in the diff pane, and who wrote it if that is someone else.
+pub fn App.about_commit(a: App) -> str {
+    let said = a.about.splitn("\n", 4)
+    if said.len() < 3 { return "" }
+    let out: Vec<str> = [a.shown[0..std.num.min<u64>(7, a.shown.len())].clone()]
+    if a.repo.commits.find_index({ c => c.hash == a.shown }) is .Some(i) {
+        out.push(match a.repo.commits[i].signature { .Good => "verified", .Signed => "signed", .Unsigned => "not signed", .Bad => "bad signature" })
+        if a.repo.commits[i].kept { out.push("pushed under another hash") } else if a.repo.commits[i].ahead && !a.repo.commits[i].pushed() { out.push("not pushed") }
+    }
+    out.push(said[2].trim().clone())
+    if said[1] != a.repo.me { out.push("${said[0]} <${said[1]}>") }
+    std.text.join(out, "   ")
+}
+
+const MOST_SEEN: u64 = 16_000_000
+
+priv fn App.keep_seen(mut a: App, hash: str, said: str) {
+    if said.len() == 0 || a.seen.contains(hash) { return }
+    if a.seen_bytes + said.len() > MOST_SEEN { a.seen = Map.new(); a.seen_bytes = 0 }
+    a.seen.insert(hash.clone(), said.clone())
+    a.seen_bytes += said.len()
+}
+
+/// Shows what is selected if that needs no waiting for git, and otherwise leaves it to `Task.Show`.
+priv fn App.show_soon(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(e) = a.selected() else { a.show_selected(); return }
+    let id = identity(a, e)
+    if show_args(a, e).len() == 0 || a.seen.contains(id) || (id == a.shown && !a.holding) { a.show_selected() } else { a.loading = true }
+}
+
+/// Generates a unique temporary file path inside `git_dir` for this process.
+pub fn App.temp_path(mut a: App, kind: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let pid = std.sys.Process.pid()
+    loop {
+        a.temp_seq += 1
+        let path = "${a.repo.git_dir}/hotfoot-$kind-$pid-${a.temp_seq}"
+        if !(std.sys.Fs.exists(path) ?? false) { return path }
+    }
+}
+
+/// Notes a temporary file in `git_dir` to delete once the current action finishes.
+pub fn App.note_temp(mut a: App, path: str) {
+    if a.temp_files.find_index({ p => p == path }) is .None { a.temp_files.push(path.clone()) }
+}
+
+/// Removes temporary files written for the finished action.
+pub fn App.clean_temps(mut a: App) needs { std.sys.Fs } {
+    for p in a.temp_files {
+        if (try std.sys.Fs.remove(p)) is .Err(e) && e.kind != .NotFound { a.complain("could not remove $p: ${e.kind}") }
+    }
+    a.temp_files.clear()
+}
+
+/// Clears cached diffs and images when an idle app is trimmed.
+pub fn App.trim_cache(mut a: App) {
+    a.seen = Map.new()
+    a.seen_bytes = 0
+    a.checked = Map.new()
+    a.pictures.clear()
+    a.placed.clear()
+    a.diff = hotfoot.diff.Diff {}
+    a.diff_text = ""
+    a.shown = ""
+    a.about = ""
+}
+
+/// Whether the diff pane holds what a failed command said.
+pub fn App.is_holding(a: App) -> bool { a.holding }
+
+/// Draws what is selected again, after it has changed.
+pub fn App.show_again(mut a: App) needs { std.sys.Process, std.sys.Fs } { a.shown = ""; a.show_selected() }
+
+/// Waits for the diff of what is selected, for a key that acts on it.
+pub fn App.catch_up(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    if a.loading { a.show_selected() }
+}
+
+priv fn App.wants_diff(mut a: App) -> Effect {
+    if !a.loading { return .None }
+    let .Some(e) = a.selected() else { return .None }
+    a.fetching = identity(a, e)
+    let argv: Vec<str> = ["git"]
+    argv.append_move(show_args(a, e))
+    .Run { task: .Show, argv }
+}
+
+/// Whether the diff last asked for is no longer the one to show.
+pub fn App.moved_on(a: App) -> bool { !a.loading || !(a.selected() is .Some(e) && identity(a, e) == a.fetching) }
+
+priv fn App.heard_diff(mut a: App, said: str) needs { std.sys.Process, std.sys.Fs } {
+    if a.selected() is .Some(e) && a.loading && identity(a, e) == a.fetching { a.show_text(e, said) }
+}
+
+pub fn App.set_diff(mut a: App, text: str) {
+    a.diff_text = text.clone()
+    a.diff = if text.len() > LARGEST_DIFF {
+        hotfoot.diff.Diff { rows: hotfoot.diff.note("This diff is too large to show here. Press e to open the file.") }
+    } else {
+        hotfoot.diff.parse(text)
+    }
+    a.diff_cursor = 0
+    a.diff_top = 0
+    a.mark = .None
+    a.marked.clear()
+    a.pictures.clear()
+    a.pr_checks.clear()
+    a.places.clear()
+    a.clash_text = ""
+    a.rev += 1
+}
+
+priv fn App.entry_stamp(a: App, e: Entry) -> str needs { std.sys.Fs } {
+    let .File(i) = e else { return "" }
+    let path = if a.repo.files[i].area == .Staged { "${a.repo.git_dir}/index" } else { "${a.repo.root}/${a.repo.files[i].path}" }
+    let .Ok(st) = try std.sys.Fs.stat(path) else { return "" }
+    if st.kind != .File { return "" }
+    "${st.len}:${st.modified.ns}:${st.changed.ns}:${st.inode}"
+}
+
+/// Key identifying the exact `(head, base, merge driver)` pair for `merge-tree`.
+pub fn App.conflict_key(a: App) -> str {
+    if !a.found || a.repo.operation != .None || a.repo.base.len() == 0 || a.repo.head.len() < 40 { return "" }
+    let base = if a.repo.base_oid.len() >= 40 { a.repo.base_oid.clone() } else { a.repo.base.clone() }
+    "${a.repo.head}\0$base\0${a.repo.merge_config}"
+}
+
+/// Drops the cached conflict check so the next background task recomputes it.
+pub fn App.invalidate_conflicts(mut a: App) {
+    a.conflicts_key = ""
+    a.conflicts_asking = ""
+    a.repo.conflicts_known = false
+}
+
+priv fn App.wants_merge_tree(mut a: App) -> Effect {
+    let key = a.conflict_key()
+    if key.len() == 0 || key == a.conflicts_key { return .None }
+    a.conflicts_asking = key
+    .Run { task: .MergeTree, argv: ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", a.repo.base.clone()] }
+}
+
+priv fn App.current_stash_stamp(a: App) -> str needs { std.sys.Fs } {
+    let out = ""
+    for path in ["${a.repo.common_dir}/refs/stash", "${a.repo.common_dir}/logs/refs/stash"] {
+        if (try std.sys.Fs.stat(path)) is .Ok(st) { out = "$out${st.len}:${st.modified.ns}:${st.changed.ns}:${st.inode};" }
+    }
+    out
+}
+
+priv fn App.wants_poll(mut a: App) -> Effect {
+    if !a.poll_due || !a.found || a.busy is .Some(_) || a.holding || a.loading || !(a.mode is .Browse) { return .None }
+    a.poll_due = false
+    .Run { task: .Poll, argv: ["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--show-stash", "-z", "--untracked-files=all"] }
+}
+
+/// What the background task `task` has to run, if there is anything left to find out.
+pub fn App.wants(mut a: App, task: Task) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if task == .Show { return a.wants_diff() }
+    if task == .Past { return if a.found { a.wants_more() } else { .None } }
+    if task == .Popup { return a.wants_popup() }
+    if task == .Poll { return a.wants_poll() }
+    if task == .Belong { return a.wants_belong() }
+    if !a.found || a.repo.operation != .None { return .None }
+    match task {
+        .Verify => a.verify(),
+        .MergeTree => a.wants_merge_tree(),
+        .PullRequest => { a.look_for_new(); a.wants_pull() }
+        .Merging => a.wants_merging(),
+        // A popup can't be added to once it is open, so the list has to be there before.
+        .PullList => if a.popups && !a.asked_pulls && a.repo.trunk.len() > 0 { App.wants_list() } else { .None },
+        .StackView => if a.repo.stack is .Some(_) && a.asked_stack != a.repo.branch {
+            .Run { task, argv: ["gh", "stack", "view", "--json"] }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn App.verify(a: App) -> Effect {
+    let argv: Vec<str> = ["git", "log", "--no-walk=unsorted", "--format=%H %G?"]
+    for c in a.repo.commits {
+        if c.ahead && c.signature == .Signed && !a.checked.contains(c.hash) { argv.push(c.hash.clone()) }
+    }
+    if argv.len() == 4 { .None } else { .Run { task: .Verify, argv } }
+}
+
+/// Takes the result of a `Run` and answers what to run next.
+pub fn App.finished(mut a: App, task: Task, ok: bool, stdout: str, stderr: str) -> Effect
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    if task == .PullRequest {
+        a.heard_pull(ok, stdout, stderr)
+        return .None
+    }
+    if task == .PullList {
+        a.asked_pulls = true
+        if ok { a.heard_list(stdout) }
+        return .None
+    }
+    if task == .Popup { return a.heard_popup(ok, stdout, stderr) }
+    if task == .Show { a.heard_diff(stdout); return .None }
+    if task == .Past { a.heard_more(ok, stdout); return .None }
+    if task == .Belong { return a.heard_belong(ok, stdout) }
+    if task == .MergeTree {
+        if stdout.split("\n")[0].trim().len() < 40 { return .None }
+        let key = a.conflict_key()
+        if key.len() > 0 && key == a.conflicts_asking {
+            a.repo.conflicts = hotfoot.repo.parse_conflicts(stdout)
+            a.repo.conflicts_known = true
+            a.conflicts_key = key
+            a.rev += 1
+        }
+        return .None
+    }
+    if task == .Poll {
+        if !ok || a.busy is .Some(_) || a.holding || !(a.mode is .Browse) { return .None }
+        let stashes_now = a.current_stash_stamp()
+        if stdout != a.status_text || stashes_now != a.stash_stamp {
+            a.status_text = stdout.clone()
+            a.stash_stamp = stashes_now
+            a.refresh()
+            return .None
+        }
+        let .Some(e) = a.selected() else { return .None }
+        if e is .File(_) | .Dir(_) {
+            let stamp = a.entry_stamp(e)
+            if stamp.len() == 0 || stamp != a.diff_stamp {
+                a.shown = ""
+                a.loading = true
+            }
+        }
+        return .None
+    }
+    if task == .Merging { a.heard_merging(stdout); return .None }
+    if task == .WhoAmI { a.heard_login(ok, stdout, stderr); return .None }
+    if task == .StackView {
+        a.asked_stack = a.repo.branch.clone()
+        if ok && a.mode is .Browse { a.refresh() }
+        return .None
+    }
+    if task == .Verify {
+        a.motion.vouched.clear()
+        if !ok { a.rev += 1; return .None }
+        hotfoot.repo.apply_checks(stdout, mut a.repo)
+        let seen: Set<str> = Set.new()
+        for line in stdout.split("\n") {
+            let f = line.split(" ")
+            if f.len() == 2 { let _ = seen.insert(f[0].clone()) }
+        }
+        if a.checked.len() + seen.len() > 10_000 { a.checked = Map.new() }
+        for i in 0..a.repo.commits.len() {
+            if a.repo.commits[i].ahead && seen.contains(a.repo.commits[i].hash) {
+                a.checked.insert(a.repo.commits[i].hash.clone(), a.repo.commits[i].signature)
+            }
+        }
+        a.rev += 1
+        return .None
+    }
+    if task == .Title {
+        if !ok { a.untitle() }
+        return .None
+    }
+    if task == .Rex {
+        if !ok { a.complain("Rex: ${stderr.trim()}") }
+        return .None
+    }
+    if task == .CheckLog {
+        a.busy = .None
+        a.queue.clear()
+        let body = plain(if ok && stdout.trim().len() > 0 { log_lines(stdout.trim()) } else { "$stdout\n$stderr".trim().clone() })
+        a.hold(if body.len() > 0 { body } else { "No failed log output" })
+        if a.places.len() > 0 { a.diff_cursor = a.places[0].row }
+        if ok { a.say(a.done.clone()) } else { a.complain("Could not load check log") }
+        return .None
+    }
+    a.busy = .None
+    a.acted = true
+    a.owed = a.away
+    if ok && a.queue.len() > 0 {
+        if a.capturing.len() > 0 {
+            let value = stdout.trim()
+            let prefix = "${a.capturing}:"
+            for i in 0..a.queue.len() {
+                for k in 0..a.queue[i].argv.len() {
+                    let arg = a.queue[i].argv[k].clone()
+                    if arg == a.capturing { a.queue[i].argv[k] = value.clone() }
+                    else if arg.starts_with(prefix) { a.queue[i].argv[k] = "$value:${arg[prefix.len()..]}" }
+                }
+            }
+        }
+        let .Ok(next) = try a.queue.remove(0) else { return .None }
+        return a.launch(next)
+    }
+    a.queue.clear()
+    let rebasing = (std.sys.Fs.exists("${a.repo.git_dir}/rebase-merge") ?? true) || (std.sys.Fs.exists("${a.repo.git_dir}/rebase-apply") ?? true)
+    if !rebasing { a.clean_temps() }
+    if ok {
+        if task == .Push { a.note_push(a.running.clone()) }
+        if task == .Merge { a.forget_merging() }
+        if task is .Push | .Stack | .Fork | .Checkout | .Fetch | .Merge {
+            if task == .Checkout { a.forget_pull() } else { a.recheck_pull() }
+            a.asked_stack = ""
+        }
+        let signed = if task == .Sign { (oldest_unsigned(a.repo.commits) ?? 0) + 1 } else { 0 }
+        a.refresh()
+        a.vouch(signed)
+        a.conclude()
+        let sent = std.mem.replace(mut a.sent, "")
+        a.drop_draft(sent)
+        a.say_done(task)
+        return .None
+    }
+    a.sent = ""
+    if task == .Sign { let _ = hotfoot.repo.stdout_of(a.repo.root, ["rebase", "--abort"]) }
+    a.refresh()
+    a.conclude()
+    let clashes: u64 = 0
+    for f in a.repo.files { if f.area == .Conflicted { clashes += 1 } }
+    if task != .Sign && a.repo.operation != .None && clashes > 0 {
+        a.select(a.entries.find_index({ e => e is .File(i) && a.repo.files[i].area == .Conflicted }) ?? 0)
+        a.complain("Stopped on conflicts in ${if clashes == 1 { "1 file" } else { "$clashes files" }}: choose sides in the diff, stage, then press m")
+        return .None
+    }
+    let said = plain("$stdout\n$stderr".trim())
+    a.hold(said)
+    if task == .Push && a.after_refusal(stderr) is .Run { task: next_task, argv } { return .Run { task: next_task, argv } }
+    a.complain(if task == .Sign { "Signing failed, so the branch is back as it was" } else if a.repo.operation != .None { "The ${task.name()} stopped: press m to go on or give up" } else {
+        let why = reason(said)
+        if why.len() > 0 { "${std.text.upper(task.name()[0..1])}${task.name()[1..]} failed: $why" } else { "The ${task.name()} failed" }
+    })
+    .None
+}
+
+// Moving
+
+priv fn step(at: u64, by: i64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    let to = at.to_i64() + by
+    if to < 0 { 0 } else { std.num.min<u64>(to.to_u64(), count - 1) }
+}
+
+pub fn App.move_by(mut a: App, by: i64) needs { std.sys.Process, std.sys.Fs } {
+    a.cursor = step(a.cursor, by, a.entries.len())
+    a.rev += 1
+    a.show_soon()
+}
+
+pub fn App.select(mut a: App, entry: u64) needs { std.sys.Process, std.sys.Fs } {
+    if entry < a.entries.len() { a.cursor = entry }
+    a.rev += 1
+    a.show_soon()
+}
+
+pub fn App.move_diff(mut a: App, by: i64) {
+    a.diff_cursor = step(a.diff_cursor, by, a.diff.rows.len())
+    a.rev += 1
+}
+
+/// Scrolls the diff and takes the cursor along, so it stays on screen.
+pub fn App.scroll_diff(mut a: App, by: i64) {
+    let last = std.u64.saturating_sub(a.diff.rows.len(), a.diff_height)
+    a.diff_top = std.num.min<u64>(step(a.diff_top, by, a.diff.rows.len()), last)
+    let bottom = std.u64.saturating_sub(a.diff_top + a.diff_height, 1)
+    a.diff_cursor = std.num.min<u64>(std.num.max<u64>(a.diff_cursor, a.diff_top), bottom)
+    a.rev += 1
+}
+
+priv fn App.next_change(mut a: App, forward: bool) {
+    let .Some(i) = a.diff.next_block(a.diff_cursor, forward) else { a.say(if forward { "This is the last change" } else { "This is the first change" }); return }
+    a.diff_cursor = i
+}
+
+/// The selected diff rows, or the change at the cursor, with the other half of replaced lines.
+priv fn App.here(a: App) -> Vec<bool> {
+    let m = a.mark ?? a.diff_cursor
+    let range: Option<(u64, u64)> = if a.mark is .Some(_) { .Some((std.num.min<u64>(m, a.diff_cursor), std.num.max<u64>(m, a.diff_cursor))) } else { a.diff.block(a.diff_cursor) }
+    let .Some(r) = range else { return [] }
+    a.diff.with_pairs(a.diff.lines(r.0, r.1))
+}
+
+/// The diff rows that `space` acts on: what `x` has marked, or else the selection or the change at
+/// the cursor. Empty when there is nothing to act on.
+pub fn App.picked(a: App) -> Vec<bool> { if a.marked.len() > 0 { a.marked.clone() } else { a.here() } }
+
+pub fn App.has_change(a: App, rows: Vec<bool>) -> bool {
+    for i in 0..rows.len() { if rows[i] && a.diff.changed_at(i) { return true } }
+    false
+}
+
+/// Marks the selection or the change at the cursor, or unmarks it, and goes on to the next.
+priv fn App.toggle_mark(mut a: App) {
+    let rows = a.here()
+    if !a.has_change(rows) { a.complain("Move to a changed line: n goes to the next one"); return }
+    if a.marked.len() == 0 { for _ in 0..rows.len() { a.marked.push(false) } }
+    let on = false
+    for i in 0..rows.len() { if rows[i] && a.diff.changed_at(i) && !a.marked[i] { on = true } }
+    let left = false
+    for i in 0..rows.len() {
+        if rows[i] && a.diff.changed_at(i) { a.marked[i] = on }
+        if a.marked[i] { left = true }
+    }
+    if !left { a.marked.clear() }
+    a.mark = .None
+    if on && a.diff.next_block(a.diff_cursor, true) is .Some(i) { a.diff_cursor = i }
+}
+
+// Keys
+
+/// The letter that does the same as a movement key.
+priv fn letter(code: u32) -> u32 {
+    if code == terminal.KEY_DOWN { 'j' }
+    else if code == terminal.KEY_UP { 'k' }
+    else if code == terminal.KEY_LEFT { 'h' }
+    else if code == terminal.KEY_RIGHT { 'l' }
+    else if code == terminal.KEY_HOME { 'g' }
+    else if code == terminal.KEY_END { 'G' }
+    else { code }
+}
+
+/// Does what `key` does in `pane` from wherever the app is, for a command given outside it.
+pub fn App.command(mut a: App, pane: Pane, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !(a.mode is .Browse) { a.mode = .Browse }
+    // Forking has no key of its own.
+    if key == 'F' { a.rev += 1; a.pane = pane; a.popup = .Ready; return a.ask_fork() }
+    a.key(pane, key.to_u32(), 0)
+}
+
+/// Scrolls the help, or closes it. Drawing it keeps `help_top` within what there is.
+pub fn App.help_key(mut a: App, code: u32) {
+    let by: i64 = if code == 'j' || code == terminal.KEY_DOWN { 1 }
+        else if code == 'k' || code == terminal.KEY_UP { -1 }
+        else if code == ' ' || code == terminal.KEY_PAGE_DOWN { 10 }
+        else if code == terminal.KEY_PAGE_UP { -10 }
+        else { 0 }
+    if by == 0 { a.mode = .Browse } else { a.help_top = step(a.help_top, by, 1000) }
+    a.rev += 1
+}
+
+/// The command for the editor that files and messages are opened in.
+pub fn App.editor(a: App) -> str { a.wanted.choose(a.repo.editor) }
+
+/// Whether a key in the changes pane only moves the selection.
+priv fn moves(code: u32) -> bool {
+    code == 'j' || code == 'k' || code == 'g' || code == 'G' || code == terminal.KEY_DOWN || code == terminal.KEY_UP
+        || code == terminal.KEY_HOME || code == terminal.KEY_END || code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP
+}
+
+/// Handles a key pressed in `pane`.
+pub fn App.key(mut a: App, pane: Pane, code: u32, mods: u8) -> Effect
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    a.rev += 1
+    a.pane = pane
+    a.popup = if a.asking() { .Passed } else { .Ready }
+    match a.mode {
+        .Help => { a.help_key(code); return .None }
+        .Confirm { .. } => {
+            let .Confirm { question, .. } = std.mem.replace(mut a.mode, .Browse) else { return .None }
+            return if code == 'y' || code == terminal.KEY_ENTER { a.confirmed(question) } else { .None }
+        }
+        .Ask { .. } => return a.ask_key(code, mods),
+        .Menu { .. } => return a.menu_key(code),
+        .Pick { .. } => return a.pick_key(code, mods),
+        .Edit { .. } => { a.edit_key(code, mods); return .None }
+        .Carry { .. } => return a.carry_key(code),
+        .Browse => (),
+    }
+    a.message = ""
+    a.after = .None
+    a.fading.clear()
+    if pane == .Changes && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 && (letter(code) == 'j' || letter(code) == 'k') {
+        a.carry(if letter(code) == 'j' { 1 } else { -1 })
+        return .None
+    }
+    if pane == .Diff || !moves(code) { a.catch_up() }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl {
+        match code {
+            'c' => return .Quit,
+            'd' => a.page(pane, 1),
+            'u' => a.page(pane, -1),
+            _ => (),
+        }
+        return .None
+    }
+    if code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP {
+        a.page(pane, if code == terminal.KEY_PAGE_DOWN { 1 } else { -1 })
+        return .None
+    }
+    match code {
+        'q' => return .Quit,
+        '?' => { a.help_top = 0; a.mode = .Help }
+        'R' => return a.read_all(),
+        'r' => if a.selected() is .Some(.Commit(_)) { a.ask_reword() } else { a.say("r rewords the selected commit, and R fetches") },
+        // A commit of main can't be folded, and that is where one looks for new ones.
+        'f' => if a.own_commit() is .Some(i) { return a.fold_commit(i) } else { return a.read_all() },
+        '/' => a.ask_search(pane),
+        'Z' => a.ask_stash(),
+        'p' => return a.pull(),
+        'P' => return a.push(),
+        'u' => a.ask_update(),
+        't' => a.ask_target(),
+        'w' => a.ask_rewrite(),
+        'b' => return a.ask_branch(),
+        '-' => return a.previous_branch(),
+        's' => a.ask_stack(),
+        'm' => a.ask_next(),
+        'c' => a.write_message(),
+        'A' => return a.add_staged(),
+        'S' => return a.ask_sign(),
+        'U' => return a.ask_uncommit(),
+        'z' => a.ask_undo(),
+        'a' => a.stage_all(),
+        'e' => return a.open(pane),
+        'J' => a.scroll_diff(SCROLL),
+        'K' => a.scroll_diff(-SCROLL),
+        TAB => return .Focus(if pane == .Changes { .Diff } else { .Changes }),
+        _ => return if pane == .Changes { a.changes_key(letter(code)) } else { a.diff_key(letter(code)) },
+    }
+    .None
+}
+
+priv fn App.page(mut a: App, pane: Pane, by: i64) needs { std.sys.Process, std.sys.Fs } {
+    if pane == .Changes { a.move_by(by * (a.height / 2).to_i64()) } else { a.move_diff(by * (a.diff_height / 2).to_i64()) }
+}
+
+priv fn App.changes_key(mut a: App, code: u32) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match code {
+        'j' => a.move_by(1),
+        'k' => a.move_by(-1),
+        'g' => a.select(0),
+        'G' => a.select(std.u64.saturating_sub(a.entries.len(), 1)),
+        ENTER => match a.selected() {
+            .Some(.Branch(i)) => return a.switch_to(a.stack_branch(i), false),
+            .Some(.Dir(i)) => a.fold(i),
+            .Some(.Stashes) => a.fold_stashes(),
+            _ => return .Focus(.Diff),
+        },
+        '`' => a.flatten(),
+        'l' => return .Focus(.Diff),
+        ' ' => match a.selected() {
+            .Some(.Dir(i)) => a.toggle_dir(i),
+            .Some(.Stashes) => a.fold_stashes(),
+            .Some(.Stash(i)) => a.ask_stash_menu(i),
+            .Some(.Commit(_)) => a.carry(0),
+            _ => a.toggle_file(),
+        },
+        'd' => match a.selected() {
+            .Some(.Commit(_)) => a.ask_drop(),
+            .Some(.Stash(i)) => a.ask_drop_stash(i),
+            _ => a.ask_discard(),
+        },
+        'n' => if a.sought(.Changes).len() > 0 { a.find(.Next) },
+        'N' => if a.sought(.Changes).len() > 0 { a.find(.Prev) },
+        ESCAPE => a.search = Search {},
+        'o' => return a.browse_pull(),
+        _ => (),
+    }
+    .None
+}
+
+priv fn App.diff_key(mut a: App, code: u32) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match code {
+        'j' => a.move_diff(1),
+        'k' => a.move_diff(-1),
+        'g' => a.diff_cursor = 0,
+        'G' => a.diff_cursor = std.u64.saturating_sub(a.diff.rows.len(), 1),
+        'n' => if a.sought(.Diff).len() > 0 { a.find(.Next) } else { a.next_change(true) },
+        'N' => if a.sought(.Diff).len() > 0 { a.find(.Prev) } else { a.next_change(false) },
+        ']' => a.next_change(true),
+        '[' => a.next_change(false),
+        '}' => a.next_file(true),
+        '{' => a.next_file(false),
+        'v' => a.mark = if a.mark is .Some(_) { .None } else { .Some(a.diff_cursor) },
+        'x' => a.toggle_mark(),
+        ESCAPE => if a.mark is .Some(_) { a.mark = .None }
+            else if a.marked.len() > 0 { a.marked.clear() }
+            else if a.sought(.Diff).len() > 0 { a.search = Search {} }
+            else if a.holding && a.selected() is .Some(.Pull) { a.show_again() }
+            else { return .Focus(.Changes) },
+        'h' => return .Focus(.Changes),
+        'l' => if a.selected() is .Some(.Pull) { return a.open_check_log() },
+        ' ' => if a.selected() is .Some(.Commit(_)) { a.ask_split() } else { a.toggle_lines() },
+        'i' => a.edit_line(false),
+        ENTER => if a.selected() is .Some(.Pull) { return a.open_check_log() } else { a.edit_line(false) },
+        'o' => if a.selected() is .Some(.Pull) { return a.browse_check_or_pull() } else { a.edit_line(true) },
+        _ => (),
+    }
+    .None
+}
+
+pub fn App.paste(mut a: App, text: str) needs { std.sys.Process, std.sys.Fs } {
+    if a.asking() { a.popup = .Passed }
+    match std.mem.replace(mut a.mode, .Browse) {
+        .Ask { label, input, purpose } => {
+            input.insert(text)
+            if purpose is .Search(_) { a.retype_search(input.text) }
+            a.mode = .Ask { label, input, purpose }
+        }
+        .Pick { picker, picking } => { picker.input.insert(text); picker.cursor = 0; a.mode = .Pick { picker, picking } }
+        .Edit { input, row, below } => { input.insert(text); a.mode = .Edit { input, row, below } }
+        other => a.mode = other,
+    }
+    a.rev += 1
+}
+
+// Staging
+
+/// Runs a git command that changes the repository, and says why when it fails.
+pub fn App.git(mut a: App, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let problem = hotfoot.repo.attempt(a.repo.root, args)
+    if problem is .Some(why) {
+        let line = why.split("\n")[0].clone()
+        a.complain(if line.len() > 0 { line } else { "git ${args[0]} failed" })
+        return false
+    }
+    true
+}
+
+pub fn App.toggle_file(mut a: App) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(.File(i)) = a.selected() else { return }
+    let path = a.repo.files[i].path.clone()
+    let from = a.repo.files[i].from.clone()
+    if a.repo.files[i].area == .Conflicted && has_markers(std.sys.Fs.read_text("${a.repo.root}/$path") ?? "") {
+        a.complain("$path still has conflict markers")
+        return
+    }
+    let args: Vec<str> = ["--literal-pathspecs"]
+    if a.repo.files[i].area == .Staged {
+        let verb: Vec<str> = if a.repo.commits.len() == 0 { ["rm", "--cached", "--quiet", "--"] } else { ["restore", "--staged", "--"] }
+        for w in verb { args.push(w.clone()) }
+        if from.len() > 0 { args.push(from) }
+    } else {
+        for w in ["add", "--"] { args.push(w.clone()) }
+    }
+    args.push(path)
+    let resolved = a.repo.files[i].area == .Conflicted
+    if !a.git(args) { return }
+    a.refresh()
+    if resolved { a.select(a.entries.find_index({ e => e is .File(k) && a.repo.files[k].area == .Conflicted }) ?? (a.entries.find_index({ e => e is .File(_) }) ?? 0)) }
+}
+
+/// Whether a line of `text` starts like one of git's conflict markers.
+pub fn has_markers(text: str) -> bool {
+    text.starts_with("<<<<<<< ") || text.contains("\n<<<<<<< ") || text.contains("\n>>>>>>> ")
+}
+
+priv fn App.stage_all(mut a: App) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if a.repo.files.len() == 0 { return }
+    let waiting = false
+    for f in a.repo.files {
+        if f.area == .Conflicted { a.complain("Stage each conflicted file once it is resolved"); return }
+        if f.area != .Staged { waiting = true }
+    }
+    let done = if waiting { a.git(["add", "--all"]) }
+        else if a.repo.commits.len() == 0 { a.git(["rm", "--cached", "--quiet", "-r", "--", "."]) }
+        else { a.git(["restore", "--staged", "."]) }
+    if done { a.refresh() }
+}
+
+/// Stages or unstages the lines that `picked` answers.
+priv fn App.toggle_lines(mut a: App) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(.File(i)) = a.selected() else { a.complain(if a.selected() is .Some(.Dir(_)) { "Select one file to stage part of it" } else { "Only uncommitted changes can be staged" }); return }
+    let area = a.repo.files[i].area
+    if area == .Conflicted { a.take_sides(i); return }
+    let rows = a.picked()
+    if !a.has_change(rows) { a.complain("Move to a changed line: n goes to the next one"); return }
+    let .Some(patch) = a.diff.patch(rows, area == .Staged) else {
+        a.complain("The file ends without a newline here, so take the whole change")
+        return
+    }
+    if !hotfoot.diff.applies(patch) { a.complain("These lines aren't UTF-8, so stage the whole file"); return }
+    let file = a.temp_path("patch")
+    if (try std.sys.write_text(file, patch)) is .Err(e) { a.complain("could not write the patch: ${e.kind}"); return }
+    let args: Vec<str> = ["apply", "--cached", "--whitespace=nowarn"]
+    if area == .Staged { args.push("--reverse") }
+    args.push(file.clone())
+    let done = a.git(args)
+    if (try std.sys.Fs.remove(file)) is .Err(e) && e.kind != .NotFound { a.complain("could not remove $file: ${e.kind}") }
+    if !done { return }
+    let was = a.shown.clone()
+    a.refresh()
+    if a.shown == was { a.diff_cursor = a.diff.near(rows.find_index({ on => on }) ?? 0) }
+}
+
+priv fn App.ask_discard(mut a: App) {
+    let .Some(.File(i)) = a.selected() else {
+        if a.selected() is .Some(.Dir(_)) { a.complain("Discard files one at a time") }
+        return
+    }
+    if a.repo.files[i].area == .Staged { a.complain("Only unstaged changes can be discarded"); return }
+    let path = a.repo.files[i].path.clone()
+    let text = if a.repo.files[i].area == .Conflicted { "Bring back the conflicts in $path? What was resolved in it is lost" } else if a.repo.files[i].status == '?' { "Delete $path? git has no copy of it" } else { "Discard the unstaged changes in $path?" }
+    a.mode = .Confirm { question: .Discard, text }
+}
+
+priv fn App.discard(mut a: App) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(.File(i)) = a.selected() else { return }
+    let path = a.repo.files[i].path.clone()
+    let done = if a.repo.files[i].area == .Conflicted {
+        a.git(["--literal-pathspecs", "checkout", "--merge", "--", path])
+    } else if a.repo.files[i].status == '?' {
+        a.git(["--literal-pathspecs", "clean", "--force", "--quiet", "--", path])
+    } else {
+        a.git(["--literal-pathspecs", "restore", "--", path])
+    }
+    if done { a.refresh() }
+}
+
+// Committing and signing
+
+/// Runs `steps` in order until one fails, then says `done`.
+pub fn App.begin(mut a: App, steps: Vec<Step>, done: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if a.busy is .Some(t) { a.complain("Wait for the ${t.name()} to finish"); return .None }
+    if steps.len() == 0 { return .None }
+    a.remember(steps, done)
+    a.queue = steps[1..].to_vec()
+    a.done = done.clone()
+    a.launch(steps[0].clone())
+}
+
+priv fn App.launch(mut a: App, step: Step) -> Effect {
+    a.busy = .Some(step.task)
+    a.acted = false
+    a.capturing = step.capture.clone()
+    a.running = step.argv.clone()
+    a.rev += 1
+    .Run { task: step.task, argv: step.argv.clone() }
+}
+
+pub fn has_staged(a: App) -> bool {
+    for f in a.repo.files { if f.area == .Staged { return true } }
+    false
+}
+
+pub fn App.ask_key(mut a: App, code: u32, mods: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Ask { label, input, purpose } = std.mem.replace(mut a.mode, .Browse) else { return .None }
+    match input.key(code, mods) {
+        .Editing => {
+            if purpose is .Search(_) { a.retype_search(input.text) }
+            a.mode = .Ask { label, input, purpose }
+        }
+        .Cancel => if purpose is .Search(_) { a.leave_search() } else { a.keep_draft(purpose, input.text) },
+        .Submit => {
+            let text = input.text.trim().clone()
+            match purpose {
+                .Stash => return a.stash_push(text),
+                .Search(_) => {
+                    a.retype_search(text)
+                    if text.len() > 0 && a.search_place().1 == 0 { a.leave_search(); a.complain("Nothing here has \"$text\" in it") }
+                    return .None
+                }
+                _ => {
+                    a.keep_draft(purpose, text)
+                    if text.len() == 0 { return .None }
+                    let effect: Effect = match purpose {
+                        .Commit { all } => a.commit(text, all),
+                        .Reword(hash) => a.reword(hash, text),
+                        .StackBranch => a.grow_stack(text),
+                        .Split { hash, before } => a.split(hash, text, before),
+                        _ => .None,
+                    }
+                    a.sending(purpose, effect)
+                    return effect
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The oldest unsigned commit on this branch, or `None`.
+pub fn oldest_unsigned(commits: Vec<hotfoot.repo.Commit>) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..commits.len() {
+        if commits[i].ahead && commits[i].signature == .Unsigned { found = .Some(i) }
+    }
+    found
+}
+
+priv fn App.ask_sign(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if a.repo.operation != .None { a.complain("Finish the ${a.repo.operation} first"); return .None }
+    let .Some(oldest) = oldest_unsigned(a.repo.commits) else { a.say("Every commit on this branch is signed"); return .None }
+    let pushed: u64 = 0
+    for i in 0..oldest + 1 {
+        if a.repo.commits[i].parents > 1 { a.complain("There is a merge among these commits, so sign them by hand"); return .None }
+        if a.repo.commits[i].pushed() { pushed += 1 }
+    }
+    let what = if oldest == 0 { "the last commit" } else { "the last ${oldest + 1} commits" }
+    if pushed == 0 { return a.sign() }
+    a.mode = .Confirm { question: .Sign, text: "Rewrite $what ($pushed pushed), signed?" }
+    .None
+}
+
+priv fn App.sign(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Some(oldest) = oldest_unsigned(a.repo.commits) else { return .None }
+    let argv: Vec<str> = ["git", "-c", "core.editor=true", "rebase", "--force-rebase", "--gpg-sign", "--autostash", "--update-refs"]
+    argv.push(if a.repo.commits[oldest].parents == 0 { "--root" } else { "${a.repo.commits[oldest].hash}^" })
+    a.motion.signed = 0
+    a.begin([Step { task: .Sign, argv }], "Signed")
+}
+
+priv fn App.confirmed(mut a: App, move q: Question) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match q {
+        .Discard => a.discard(),
+        .Sign => return a.sign(),
+        .Undo(last) => a.undo(last),
+        .Run { steps, done } => {
+            // The question was about the commits of that time.
+            let forces = steps.find_index({ s => s.argv.find_index({ w => w.starts_with("--force-with-lease") }) is .Some(_) }) is .Some(_)
+            if forces && a.read(["rev-parse", "HEAD"]) != a.repo.head {
+                a.refresh()
+                a.complain("This branch has moved since the question, so nothing was pushed")
+                return .None
+            }
+            return a.begin(steps, done)
+        }
+    }
+    .None
+}
+
+// Editing
+
+/// The file and line to open for what is selected in `pane`.
+priv fn App.open(mut a: App, pane: Pane) -> Effect {
+    if a.place_to_open(pane) is .Some(p) { return .Open { path: p.path, line: p.line } }
+    if a.selected() is .Some(.File(i)) && a.diff.hunks.len() == 0 {
+        return .Open { path: a.repo.files[i].path.clone(), line: 1 }
+    }
+    let row = a.diff_cursor
+    if pane == .Changes {
+        row = a.diff.rows.find_index({ r => r.kind == .Hunk }) ?? 0
+    }
+    if row >= a.diff.rows.len() { return .None }
+    let .Some(h) = a.diff.rows[row].hunk else { a.complain("Move to a line first"); return .None }
+    .Open { path: a.diff.hunks[h].path.clone(), line: line_at(a.diff, row) }
+}
+
+/// The line in the new file for `row`. A removed line has none, so it takes the nearest one in its
+/// hunk: the next, or else the one before.
+priv fn line_at(d: hotfoot.diff.Diff, row: u64) -> u64 {
+    let i = row
+    while i < d.rows.len() && d.rows[i].hunk == d.rows[row].hunk {
+        if d.rows[i].new > 0 { return d.rows[i].new }
+        i += 1
+    }
+    i = row
+    while i > 0 && d.rows[i].new == 0 { i -= 1 }
+    std.num.max<u64>(d.rows[i].new, 1)
+}
+
+priv fn App.edit_line(mut a: App, below: bool) {
+    let .Some(.File(i)) = a.selected() else { a.complain("Only uncommitted changes can be edited here"); return }
+    if a.repo.files[i].area == .Staged { a.complain("Unstage this to edit it here, or press e for ${hotfoot.editor.name(a.editor())}"); return }
+    let .Some(row) = editable_row(a.diff, a.diff_cursor) else { a.complain("Move to a line that is in the file"); return }
+    a.diff_cursor = row
+    let text = a.diff.rows[row].text.clone()
+    if text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+    let start = if below { indent(text) } else { text }
+    a.mode = .Edit { input: hotfoot.input.Input.of(start), row, below }
+}
+
+/// The row to edit from `row`: itself, or for a removed line the line that replaced it.
+pub fn editable_row(d: hotfoot.diff.Diff, row: u64) -> Option<u64> {
+    if row >= d.rows.len() { return .None }
+    let i = row
+    if d.rows[row].kind == .Del {
+        let first = row
+        while first > 0 && d.rows[first - 1].kind == .Del { first -= 1 }
+        while i < d.rows.len() && d.rows[i].kind == .Del { i += 1 }
+        i += row - first
+        if i >= d.rows.len() || d.rows[i].kind != .Add { return .None }
+    }
+    if d.rows[i].kind is .Add | .Context | .Ours | .Theirs { .Some(i) } else { .None }
+}
+
+priv fn indent(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    s[0..i].clone()
+}
+
+priv fn App.edit_key(mut a: App, code: u32, mods: u8) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Edit { input, row, below } = std.mem.replace(mut a.mode, .Browse) else { return }
+    match input.key(code, mods) {
+        .Editing => a.mode = .Edit { input, row, below },
+        .Cancel => (),
+        .Submit => a.save_line(row, input.text, below),
+    }
+}
+
+priv fn App.save_line(mut a: App, row: u64, text: str, below: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(.File(i)) = a.selected() else { return }
+    let path = "${a.repo.root}/${a.repo.files[i].path}"
+    let line = a.diff.rows[row].new
+    let content = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { a.complain("Could not read the file as text"); return } }
+    let .Some(changed) = replace_line(content, line, a.diff.rows[row].text, text, below) else {
+        a.refresh()
+        a.complain("The file changed underneath, so nothing was written")
+        return
+    }
+    if (try std.sys.write_text(path, changed)) is .Err(e) { a.complain("Could not write the file: ${e.kind}"); return }
+    let at = a.diff_cursor
+    a.refresh()
+    a.diff_cursor = step(at, if below { 1 } else { 0 }, a.diff.rows.len())
+    a.say("Saved line ${if below { line + 1 } else { line }}")
+}
+
+/// `content` with line `number` replaced by `text`, or `text` added below it. `None` when that
+/// line is no longer `was`. Line endings stay as they are.
+pub fn replace_line(content: str, number: u64, was: str, text: str, below: bool) -> Option<str> {
+    let lines = content.split("\n")
+    if number == 0 || number > lines.len() || lines[number - 1] != was { return .None }
+    let ending = if was.ends_with("\r") { "\r" } else { "" }
+    let out = std.text.with_capacity(content.len() + text.len() + 2)
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        if i + 1 != number {
+            out.push(lines[i])
+        } else if below {
+            out.push(lines[i])
+            out.push("\n$text$ending")
+        } else {
+            out.push("$text$ending")
+        }
+    }
+    .Some(out)
+}

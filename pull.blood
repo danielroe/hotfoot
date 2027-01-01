@@ -1,0 +1,451 @@
+/// The pull request of a branch: finding it, reading its checks, and showing it.
+namespace hotfoot.app
+
+const FIELDS: str = "number,title,state,isDraft,url,body,author,baseRefName,headRefName,headRefOid,headRepositoryOwner,isCrossRepository,maintainerCanModify,reviewDecision,latestReviews,mergeable,statusCheckRollup"
+const STARTING_NS: u64 = 10_000_000_000
+const WAITING_NS: u64 = 30_000_000_000
+const SETTLED_NS: u64 = 180_000_000_000
+
+@derive(std.Json)
+pub struct Account { pub login: str = "" }
+
+@derive(std.Json)
+pub struct Review {
+    pub author: Option<Account>
+    pub state: str = ""
+}
+
+/// A check run or a commit status, which GitHub gives in one list.
+@derive(std.Json)
+pub struct Check {
+    pub name: Option<str>
+    pub context: Option<str>
+    @std.Json(rename: "workflowName") pub workflow: Option<str>
+    pub conclusion: Option<str>
+    pub state: Option<str>
+    @std.Json(rename: "startedAt") pub started: Option<str>
+    @std.Json(rename: "createdAt") pub created: Option<str>
+    @std.Json(rename: "detailsUrl") pub url: Option<str>
+    @std.Json(rename: "targetUrl") pub target: Option<str>
+}
+
+@derive(std.Json)
+pub struct PullRequest {
+    pub number: u64
+    pub title: str = ""
+    pub state: str = ""
+    @std.Json(rename: "isDraft") pub draft: bool = false
+    pub body: str = ""
+    pub author: Option<Account>
+    @std.Json(rename: "baseRefName") pub base: str = ""
+    @std.Json(rename: "headRefName") pub branch: str = ""
+    @std.Json(rename: "headRefOid") pub head: str = ""
+    @std.Json(rename: "headRepositoryOwner") pub owner: Option<Account>
+    @std.Json(rename: "isCrossRepository") pub cross: bool = false
+    @std.Json(rename: "maintainerCanModify") pub modifiable: bool = false
+    @std.Json(rename: "reviewDecision") pub review: Option<str>
+    @std.Json(rename: "latestReviews") pub reviews: Option<Vec<Review>>
+    pub mergeable: Option<str>
+    @std.Json(rename: "statusCheckRollup") pub checks: Option<Vec<Check>>
+    /// How it can be merged, which is asked for apart.
+    pub merging: Option<Merging>
+    /// The checks for the last push haven't all been listed yet.
+    pub waiting: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Passed, Failed, Running, Skipped }
+
+pub fn Check.outcome(c: Check) -> Outcome {
+    let said = c.conclusion ?? ""
+    if said.len() == 0 { said = c.state ?? "" }
+    match said {
+        "SUCCESS" => .Passed,
+        "SKIPPED" | "NEUTRAL" => .Skipped,
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" => .Failed,
+        _ => .Running,
+    }
+}
+
+pub fn Check.title(c: Check) -> str {
+    let name = if c.name is .Some(n) { n.clone() } else if c.context is .Some(n) { n.clone() } else { "check" }
+    if c.workflow is .Some(w) && w.len() > 0 { "$w / $name" } else { name }
+}
+
+pub fn Check.link(c: Check) -> str { (c.url ?? (c.target ?? "")).clone() }
+
+/// Builds a `gh run view --log-failed` command for a GitHub Actions check URL, if applicable.
+pub fn actions_log_argv(url: str) -> Option<Vec<str>> {
+    let marker = "/actions/runs/"
+    let start = (try url.find(marker)).ok()? + marker.len()
+    let rest = url[start..].clone()
+    let run_end = (try rest.find("/")).ok() ?? rest.len()
+    let run_id = rest[0..run_end].clone()
+    let run_num: Option<u64> = try std.num.parse_u64(run_id)
+    if run_id.len() == 0 || run_num is .None { return .None }
+    let job_marker = "/job/"
+    if (try rest.find(job_marker)) is .Ok(j) {
+        let after = rest[j + job_marker.len()..].clone()
+        let end = (try after.find("/")).ok() ?? ((try after.find("?")).ok() ?? after.len())
+        let job_id = after[0..end].clone()
+        let job_num: Option<u64> = try std.num.parse_u64(job_id)
+        if job_id.len() > 0 && job_num is .Some(_) {
+            return .Some(["gh", "run", "view", "--job=$job_id", "--log-failed"])
+        }
+    }
+    .Some(["gh", "run", "view", run_id, "--log-failed"])
+}
+
+/// The checks that count: of the runs with one name, the one that started last.
+pub fn PullRequest.latest(p: PullRequest) -> Vec<Check> {
+    let out: Vec<Check> = []
+    for c in p.checks ?? [] {
+        let title = c.title()
+        let stamp = c.started ?? (c.created ?? "")
+        if out.find_index({ o => o.title() == title }) is .Some(i) {
+            if stamp.cmp(out[i].started ?? (out[i].created ?? "")) is .Greater { out[i] = c.clone() }
+        } else {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Counts of latest checks by outcome: (passed, failed, running, skipped).
+pub fn PullRequest.tally(p: PullRequest) -> (u64, u64, u64, u64) {
+    let (passed, failed, running, skipped): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for c in p.latest() {
+        match c.outcome() {
+            .Passed => passed += 1,
+            .Failed => failed += 1,
+            .Running => running += 1,
+            .Skipped => skipped += 1,
+        }
+    }
+    (passed, failed, running, skipped)
+}
+
+pub fn PullRequest.count(p: PullRequest, o: Outcome) -> u64 {
+    let n: u64 = 0
+    for c in p.latest() { if c.outcome() == o { n += 1 } }
+    n
+}
+
+/// The branch the pull request comes from, with its owner when that is a fork.
+pub fn PullRequest.source(p: PullRequest) -> str {
+    if p.cross && p.owner is .Some(o) { "${o.login}:${p.branch}" } else { p.branch.clone() }
+}
+
+// Finding it
+
+/// The owner in a GitHub address such as `git@github.com:owner/repo.git`.
+pub fn owner_of(url: str) -> str {
+    let path = url.strip_suffix("/") ?? url.clone()
+    let slash = path.rfind("/") ?? return ""
+    let before = path[0..slash].clone()
+    let start = before.rfind("/") ?? 0
+    let colon = before.rfind(":") ?? 0
+    let from = std.num.max<u64>(start, colon)
+    if from == 0 { "" } else { before[from + 1..].clone() }
+}
+
+/// A branch's tracking info, for deciding how to query `gh pr view`.
+pub struct Tracking {
+    pub branch: str
+    pub merge: str
+    pub owner: str
+    pub home: str
+}
+
+/// What to ask `gh pr view` for, most certain first, from what the branch follows.
+pub fn selectors(t: Tracking) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.merge.starts_with("refs/pull/") {
+        let stop = std.text.find_byte_in(t.merge, 10, t.merge.len(), '/')
+        out.push(t.merge[10..stop].clone())
+        return out
+    }
+    let followed = t.merge.strip_prefix("refs/heads/") ?? ""
+    if followed.len() > 0 {
+        if t.owner.len() > 0 && t.owner != t.home { out.push("${t.owner}:$followed") } else { out.push(followed) }
+    }
+    if out.find_index({ s => s == t.branch }) is .None { out.push(t.branch.clone()) }
+    out
+}
+
+/// The commands that look for this branch's pull request, to run until one finds it.
+priv fn App.pull_queries(a: App) -> Vec<Vec<str>> needs { std.sys.Process } {
+    if a.pull_request is .Some(p) && a.asked_pull == a.repo.branch { return [["gh", "pr", "view", "${p.number}", "--json", FIELDS.clone()]] }
+    let remote = a.read(["config", "branch.${a.repo.branch}.remote"])
+    let address = if remote.contains("/") || remote.contains(":") { remote } else if remote.len() > 0 { a.read(["remote", "get-url", remote]) } else { "" }
+    let home = owner_of(a.read(["remote", "get-url", "${a.repo.trunk.split("/")[0]}"]))
+    let merge = a.read(["config", "branch.${a.repo.branch}.merge"])
+    // A branch can follow the main it was cut from, which says nothing about its pull request.
+    if merge == "refs/heads/${hotfoot.repo.local_name(a.repo.trunk)}" && owner_of(address) == home { merge = "" }
+    let out: Vec<Vec<str>> = []
+    for s in selectors(Tracking { branch: a.repo.branch.clone(), merge, owner: owner_of(address), home }) { out.push(["gh", "pr", "view", s.clone(), "--json", FIELDS.clone()]) }
+    let at = a.repo.commits.find_index({ c => c.ahead && c.pushed() }) ?? 0
+    if at < a.repo.commits.len() && a.repo.commits[at].ahead {
+        out.push(["gh", "pr", "list", "--state", "all", "--search", "${a.repo.commits[at].hash}", "--json", FIELDS.clone(), "--jq", ".[0] // empty"])
+    }
+    out
+}
+
+pub fn App.wants_pull(a: App) -> Effect needs { std.sys.Process, std.sys.Clock } {
+    if a.repo.trunk.len() == 0 || a.repo.branch == "(detached)" || a.repo.branch == hotfoot.repo.local_name(a.repo.trunk) { return .None }
+    if a.asked_pull == a.repo.branch {
+        let .Some(p) = a.pull_request else { return .None }
+        if p.state != "OPEN" { return .None }
+        let s = p.merge_state()
+        let patience = if p.waiting { STARTING_NS } else if p.count(.Running) > 0 || s.queued || s.auto is .Some(_) { WAITING_NS } else { SETTLED_NS }
+        if std.u64.saturating_sub(std.sys.Clock.now(), a.pull_at) < patience { return .None }
+    }
+    let queries = a.pull_queries()
+    let i: u64 = if a.pull_for == a.repo.branch { a.pull_try } else { 0 }
+    if i < queries.len() { .Run { task: .PullRequest, argv: queries[i].clone() } } else { .None }
+}
+
+/// Takes what GitHub said about the pull request.
+pub fn App.heard_pull(mut a: App, ok: bool, stdout: str, stderr: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let known = a.asked_pull == a.repo.branch
+    if a.pull_for != a.repo.branch { a.pull_for = a.repo.branch.clone(); a.pull_try = 0 }
+    a.pull_at = std.sys.Clock.now()
+    a.rev += 1
+    let found: Option<PullRequest> = if ok { (try std.json.decode<PullRequest>(stdout)).ok() } else { .None }
+    if found is .Some(p) {
+        let was = if a.pull_request is .Some(old) && known { "${old.head} ${old.base} ${old.state}" } else { "" }
+        let now = "${p.head} ${p.base} ${p.state}"
+        a.asked_pull = a.repo.branch.clone()
+        let passed = p.state == "OPEN" && p.count(.Running) == 0 && p.count(.Failed) == 0 && p.count(.Passed) > 0
+        if a.pull_request is .Some(old) {
+            a.renew(old, p)
+            a.note_checks(old, p)
+            if old.number == p.number && old.head == p.head && old.state == p.state && old.draft == p.draft { p.merging = old.merging.clone() }
+        } else {
+            a.renewed_at = 0
+        }
+        if passed && a.repo.motion && a.pull_request is .Some(old) && old.head == p.head && old.count(.Running) > 0 {
+            a.motion.cheer_at = a.pull_at
+            a.motion.clock = a.pull_at
+        }
+        a.pull_request = .Some(p)
+        a.judge_checks()
+        if a.pull_request is .Some(new) && new.waiting { a.motion.cheer_at = 0 }
+        if a.holding {
+            if was != now { a.status_text = "" }
+            return
+        }
+        if a.selected() is .Some(.Pull) { a.shown = "" }
+        if was != now && a.mode is .Browse && a.busy is .None {
+            a.refresh()
+        } else {
+            // The next poll reads the repository again.
+            if was != now { a.status_text = "" }
+            a.show_selected()
+        }
+        return
+    }
+    if known { return }
+    a.off_github = stderr.contains("none of the git remotes configured") || stderr.contains("no git remotes found")
+    let absent = ok || a.off_github || stderr.contains("no pull requests found") || stderr.contains("Could not resolve to a PullRequest")
+    if !absent && a.message.len() == 0 { a.complain("Could not ask GitHub: ${stderr.trim().split("\n")[0]}") }
+    a.pull_try += 1
+    if a.pull_try >= a.pull_queries().len() || !absent || a.off_github {
+        a.asked_pull = a.repo.branch.clone()
+        a.pull_request = .None
+    }
+}
+
+/// Asks again from the start, after something that can have changed the answer.
+pub fn App.forget_pull(mut a: App) {
+    a.asked_pull = ""
+    a.pull_for = ""
+    a.pull_try = 0
+}
+
+/// What the pull request says about the branch, for reading the repository.
+pub fn App.hint(a: App) -> hotfoot.repo.Hint {
+    let conflicts_key = if a.repo.conflicts_known { a.conflict_key() } else { "" }
+    let conflicts = if conflicts_key.len() > 0 { a.repo.conflicts.clone() } else { [] }
+    let .Some(p) = a.pull_request else { return hotfoot.repo.Hint { depth: a.depth, conflicts_key, conflicts, check_conflicts: false } }
+    if a.repo.trunk.len() == 0 { return hotfoot.repo.Hint { depth: a.depth, conflicts_key, conflicts, check_conflicts: false } }
+    let base = "${a.repo.trunk.split("/")[0]}/${p.base}"
+    // GitHub takes a while to name a commit that was pushed from here.
+    let head = if a.pushed.len() > 0 && p.head == a.pushed_over { a.pushed.clone() } else { p.head.clone() }
+    if p.state == "OPEN" {
+        hotfoot.repo.Hint { base, name: p.source(), head, depth: a.depth, conflicts_key, conflicts, check_conflicts: false }
+    } else {
+        hotfoot.repo.Hint { base, depth: a.depth, conflicts_key, conflicts, check_conflicts: false }
+    }
+}
+
+// Showing it
+
+/// The pull request in rows for the diff pane, failed checks first, along with row indices for checks.
+pub fn PullRequest.rows_with_checks(p: PullRequest) -> (Vec<hotfoot.diff.Row>, Vec<(u64, Check)>) {
+    let rows: Vec<hotfoot.diff.Row> = [hotfoot.diff.Row { kind: .File, text: "#${p.number} ${p.title}" }]
+    let check_rows: Vec<(u64, Check)> = []
+    let by = if p.author is .Some(who) { who.login.clone() } else { "someone" }
+    rows.append_move(hotfoot.diff.note("$by wants to merge ${p.source()} into ${p.base}"))
+    let notes: Vec<str> = []
+    match p.review ?? "" {
+        "APPROVED" => notes.push("\u{2713} Approved"),
+        "CHANGES_REQUESTED" => notes.push("\u{2717} Changes requested"),
+        "REVIEW_REQUIRED" => notes.push("\u{25cf} Needs a review"),
+        _ => (),
+    }
+    let approved_by: Vec<str> = []
+    let requested_by: Vec<str> = []
+    for rev in p.reviews ?? [] {
+        let who = if rev.author is .Some(a) && a.login.len() > 0 { a.login.clone() } else { continue }
+        if rev.state == "APPROVED" && !approved_by.contains(who) { approved_by.push(who) }
+        else if rev.state == "CHANGES_REQUESTED" && !requested_by.contains(who) { requested_by.push(who) }
+    }
+    if approved_by.len() > 0 { notes.push("\u{2713} Approved by ${std.text.join(approved_by, ", ")}") }
+    if requested_by.len() > 0 { notes.push("\u{2717} Changes requested by ${std.text.join(requested_by, ", ")}") }
+    let unresolved = p.merge_state().unresolved_threads()
+    if unresolved > 0 { notes.push("\u{25cf} ${counted(unresolved, "unresolved review thread", "")}".trim().clone()) }
+    match p.mergeable ?? "" { "CONFLICTING" => notes.push("\u{2717} Conflicts with ${p.base}"), _ => () }
+    if p.cross && !p.modifiable && p.state == "OPEN" { notes.push("Only its author can push to it") }
+    for n in notes { rows.push(hotfoot.diff.Row { kind: .Note, text: n.clone() }) }
+
+    let s = p.merge_state()
+    if s.queued {
+        let place = if s.entry is .Some(e) && e.position > 0 { ", number ${e.position}" } else { "" }
+        rows.push(hotfoot.diff.Row { kind: .Note, text: "\u{25cf} In the merge queue$place" })
+    } else if s.auto is .Some(_) {
+        rows.push(hotfoot.diff.Row { kind: .Note, text: "\u{25cf} ${if s.has_queue { "Joins the merge queue" } else { "Merges" }} when it is ready" })
+    }
+
+    let checks = p.latest()
+    if p.waiting {
+        rows.push(hotfoot.diff.Row { kind: .Note, text: "" })
+        rows.push(hotfoot.diff.Row { kind: .File, text: "Checks" })
+        rows.push(hotfoot.diff.Row { kind: .Note, text: "\u{25cf} Starting for the last push" })
+    } else if checks.len() > 0 {
+        rows.push(hotfoot.diff.Row { kind: .Note, text: "" })
+        rows.push(hotfoot.diff.Row { kind: .File, text: "Checks" })
+        for (outcome, mark) in [(Outcome.Failed, "\u{2717}"), (.Running, "\u{25cf}"), (.Passed, "\u{2713}")] {
+            for c in checks {
+                if c.outcome() == outcome {
+                    check_rows.push((rows.len(), c.clone()))
+                    rows.push(hotfoot.diff.Row { kind: .Note, text: "$mark ${c.title()}" })
+                }
+            }
+        }
+        let skipped: u64 = 0
+        for c in checks { if c.outcome() == .Skipped { skipped += 1 } }
+        if skipped > 0 { rows.push(hotfoot.diff.Row { kind: .Note, text: "  $skipped skipped" }) }
+    }
+    if p.body.trim().len() > 0 {
+        rows.push(hotfoot.diff.Row { kind: .Note, text: "" })
+        rows.push(hotfoot.diff.Row { kind: .File, text: "Description" })
+        rows.append_move(hotfoot.diff.note(p.body.replace("\r\n", "\n")))
+    }
+    (rows, check_rows)
+}
+
+/// Opens the failed log for the check at the diff cursor, when it is a GitHub Actions run.
+pub fn App.open_check_log(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Some(c) = a.check_at_cursor() else { a.complain("Move to a check row first"); return .None }
+    let .Some(argv) = actions_log_argv(c.link()) else { a.complain("No GitHub Actions log for ${c.title()}; press o to open in browser"); return .None }
+    a.begin([act(.CheckLog, argv)], "Loaded log for ${c.title()}")
+}
+
+/// Opens the URL of the check at the diff cursor, or falls back to opening the pull request.
+pub fn App.browse_check_or_pull(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if a.check_at_cursor() is .Some(c) {
+        let url = c.link()
+        if url.starts_with("https://") || url.starts_with("http://") {
+            let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+            return a.begin([act(.Browse, [opener, url])], "Opened ${c.title()}")
+        }
+    }
+    a.browse_pull()
+}
+
+pub fn App.check_at_cursor(a: App) -> Option<Check> {
+    if !(a.selected() is .Some(.Pull)) { return .None }
+    for (row, check) in a.pr_checks {
+        if row == a.diff_cursor { return .Some(check.clone()) }
+    }
+    .None
+}
+
+/// Opens the pull request in the browser, or the page that makes one.
+pub fn App.browse_pull(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if a.pull_request is .Some(p) && a.asked_pull == a.repo.branch {
+        return a.begin([act(.Browse, ["gh", "pr", "view", "${p.number}", "--web"])], "Opened #${p.number}")
+    }
+    if a.repo.trunk.len() == 0 || a.repo.branch == hotfoot.repo.local_name(a.repo.trunk) || !a.on_branch() { a.complain("A pull request needs a branch of its own: press b"); return .None }
+    if a.asked_pull != a.repo.branch { a.complain("Still looking for the pull request"); return .None }
+    if a.off_github { a.complain("None of the remotes here is on GitHub"); return .None }
+    let t = a.target()
+    if a.repo.upstream.len() == 0 || !t.tracked { a.complain("Push the branch first: P"); return .None }
+    if a.repo.to_push > 0 { a.complain("${counted(a.repo.to_push, "commit", if a.repo.to_push == 1 { "is" } else { "are" })} not pushed: press P first"); return .None }
+    let address = if t.remote.contains("/") || t.remote.contains(":") { t.remote.clone() } else { a.read(["remote", "get-url", "${t.remote}"]) }
+    let owner = owner_of(address)
+    let home = owner_of(a.read(["remote", "get-url", "${a.repo.trunk.split("/")[0]}"]))
+    // Without a terminal gh wants to be told what goes in.
+    let argv: Vec<str> = ["gh", "pr", "create", "--web", "--head", if owner != home && owner.len() > 0 { "$owner:${t.branch}" } else { t.branch.clone() }]
+    if a.repo.stack is .Some(s) && s.index_of(a.repo.branch) is .Some(i) {
+        argv.push("--base")
+        argv.push(s.below(i))
+    }
+    a.opened_at = std.sys.Clock.now()
+    a.begin([act(.Browse, argv)], "Opened a new pull request in the browser")
+}
+
+const MAKING_NS: u64 = 600_000_000_000
+
+/// Asks again whether there is a pull request, for a while after a page for a new one was opened.
+pub fn App.look_for_new(mut a: App) needs { std.sys.Clock } {
+    if a.opened_at == 0 { return }
+    let now = std.sys.Clock.now()
+    if a.pull_request is .Some(_) || std.u64.saturating_sub(now, a.opened_at) > MAKING_NS { a.opened_at = 0; return }
+    if a.asked_pull == a.repo.branch && std.u64.saturating_sub(now, a.pull_at) >= STARTING_NS { a.forget_pull() }
+}
+
+// Checking one out
+
+@derive(std.Json)
+pub struct Listed {
+    pub number: u64
+    pub title: str = ""
+    pub author: Option<Account>
+}
+
+pub fn App.wants_list() -> Effect {
+    .Run { task: .PullList, argv: ["gh", "pr", "list", "--limit", "100", "--json", "number,title,author"] }
+}
+
+/// Keeps the open pull requests, and puts them in the branch picker if it is still open.
+pub fn App.heard_list(mut a: App, stdout: str) {
+    let .Ok(listed) = try std.json.decode<Vec<Listed>>(stdout) else { return }
+    let before = std.mem.replace(mut a.pulls, [])
+    for p in listed {
+        // The author is part of the name, so typing it finds their pull requests.
+        let by = if p.author is .Some(who) { " (${who.login})" } else { "" }
+        a.pulls.push(hotfoot.pick.Item { value: "#${p.number} ${p.title}$by" })
+    }
+    // The answer from an open popup is an index into the list.
+    if a.popup == .Open || !(a.mode is .Pick { picking, .. } && picking is .Switch) { return }
+    let .Pick { picker, picking } = std.mem.replace(mut a.mode, .Browse) else { return }
+    let items: Vec<hotfoot.pick.Item> = []
+    for i in picker.items { if before.find_index({ b => b.value == i.value }) is .None { items.push(i.clone()) } }
+    for p in a.pulls { items.push(p.clone()) }
+    picker.items = items
+    a.mode = .Pick { picker, picking }
+    a.rev += 1
+}
+
+/// The number in `#123` or `#123 a title`.
+pub fn number_of(choice: str) -> Option<u64> {
+    if !choice.starts_with("#") { return .None }
+    let stop = choice.find(" ") ?? choice.len()
+    (try std.num.parse_u64(choice[1..stop])).ok()
+}
+
+pub fn App.checkout(mut a: App, number: u64) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    a.begin([act(.Checkout, ["gh", "pr", "checkout", "$number"])], "Checked out #$number")
+}

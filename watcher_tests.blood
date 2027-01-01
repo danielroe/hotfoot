@@ -1,0 +1,63 @@
+namespace hotfoot.watcher_tests
+
+test "relevant filters hotfoot scratch files and git lockfiles" {
+    assert !hotfoot.watcher.relevant("/repo/.git/hotfoot-message")
+    assert !hotfoot.watcher.relevant("/repo/.git/hotfoot-undo")
+    assert !hotfoot.watcher.relevant("/repo/.git/hotfoot.patch")
+    assert !hotfoot.watcher.relevant("/repo/.git/index.lock")
+    assert hotfoot.watcher.relevant("/repo/.git/HEAD")
+    assert hotfoot.watcher.relevant("/repo/.git/index")
+    assert hotfoot.watcher.relevant("/repo/.git/refs/heads/main")
+}
+
+priv fn at(root: str, git_dir: str, common_dir: str) -> hotfoot.repo.Snapshot {
+    hotfoot.repo.Snapshot { root: root.clone(), git_dir: git_dir.clone(), common_dir: common_dir.clone() }
+}
+
+test "matches_repo scopes changed paths to the files and git directories of a worktree" {
+    let here = at("/a", "/a/.git", "/a/.git")
+    assert hotfoot.watcher.matches_repo(["/a/.git/index"], here)
+    assert hotfoot.watcher.matches_repo(["/a/src/x.ts"], here)
+    assert !hotfoot.watcher.matches_repo(["/b/.git/index", "/ab/x.ts"], here)
+    assert hotfoot.watcher.matches_repo(["*"], here)
+    assert hotfoot.watcher.matches_repo(["/main/.git/refs/heads/feat"], at("/w1", "/main/.git/worktrees/w1", "/main/.git"))
+}
+
+test "watcher opens cleanly and ignores non-existent directories" {
+    provide { std.sys.Host, std.os.Libc } {
+        let w = hotfoot.watcher.open()
+        defer hotfoot.watcher.Watcher.close(move w)
+        w.watch_repo(at("/nonexistent/hotfoot", "/nonexistent/hotfoot/path", ""))
+        assert w.drain().len() == 0
+    }
+}
+
+priv fn arrives(mut w: hotfoot.watcher.Watcher, s: hotfoot.repo.Snapshot, name: str) -> bool needs { std.sys.Host, std.os.Libc } {
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < end {
+        for p in w.drain(100) { if p == "*" || (p.ends_with(name) && hotfoot.watcher.matches_repo([p.clone()], s)) { return true } }
+    }
+    false
+}
+
+test "changes in git's directory arrive, and edits to files where they are watched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let w = hotfoot.watcher.open()
+        defer hotfoot.watcher.Watcher.close(move w)
+        assert w.active()
+        w.watch_repo(a.repo)
+        let _ = w.drain()
+        assert hotfoot.repo.attempt(a.repo.root, ["config", "hotfoot.theme", "light"]) is .None
+        assert arrives(mut w, a.repo, "config")
+        if std.os.target() is .MacOs {
+            std.sys.write_text("${a.repo.root}/made-elsewhere.txt", "x\n")?
+            assert arrives(mut w, a.repo, "made-elsewhere.txt")
+            assert w.patience() == 10_000_000_000
+        } else {
+            assert w.patience() == 2_000_000_000
+        }
+    }
+}

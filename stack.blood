@@ -1,0 +1,57 @@
+/// Stacks of branches as `gh stack` keeps them, in a JSON file in git's common directory.
+namespace hotfoot.stack
+
+const SCHEMA: u64 = 1
+
+@derive(Copy, std.Json)
+pub struct PullRequest {
+    pub number: u64 = 0
+    pub merged: bool = false
+}
+
+@derive(std.Json)
+pub struct Branch {
+    pub branch: str
+    @std.Json(rename: "pullRequest") pub pull_request: Option<PullRequest>
+    /// The branch below has commits that this one lacks.
+    pub stale: bool = false
+}
+
+@derive(std.Json)
+pub struct Stack {
+    pub trunk: Branch
+    /// From the bottom, next to the trunk, to the top.
+    pub branches: Vec<Branch> = []
+}
+
+@derive(std.Json)
+priv struct Catalog {
+    @std.Json(rename: "schemaVersion") schema: u64 = 0
+    stacks: Vec<Stack> = []
+}
+
+pub fn Branch.merged(b: Branch) -> bool { b.pull_request is .Some(p) && p.merged }
+
+/// The stack that holds `branch`, or `None`. A newer file format reads as no stack.
+pub fn find(catalog: str, branch: str) -> Option<Stack> {
+    let c = try { std.json.decode<Catalog>(catalog)? } catch { std.json.Bad { .. } => return .None }
+    if c.schema != SCHEMA { return .None }
+    for s in c.stacks {
+        for b in s.branches { if b.branch == branch { return .Some(s.clone()) } }
+    }
+    .None
+}
+
+/// What branch `i` is based on: the nearest unmerged branch below it, or the trunk.
+pub fn Stack.below(s: Stack, i: u64) -> str {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if !s.branches[k].merged() { return s.branches[k].branch.clone() }
+    }
+    s.trunk.branch.clone()
+}
+
+pub fn Stack.index_of(s: Stack, branch: str) -> Option<u64> {
+    s.branches.find_index { b => b.branch == branch }
+}

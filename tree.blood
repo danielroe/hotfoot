@@ -1,0 +1,121 @@
+/// Changed files as folders that fold.
+namespace hotfoot.app
+
+pub struct Dir {
+    pub area: hotfoot.repo.Area
+    /// With a slash at the end.
+    pub path: str
+    /// How much of `path` the folders above it show.
+    pub from: u64
+    pub depth: u64
+    /// The changed files in it, as indexes into the repository's files.
+    pub files: Vec<u64>
+}
+
+/// Where a file is in the tree.
+@derive(Copy)
+pub struct Nest {
+    pub depth: u64 = 0
+    /// How much of its path the folders above it show.
+    pub from: u64 = 0
+}
+
+pub fn Dir.name(d: Dir) -> str { d.path[d.from..].clone() }
+
+pub fn App.is_folded(a: App, d: Dir) -> bool { a.folded.contains("${d.area}:${d.path}") }
+
+/// Lists the files of `area`, in folders unless the list is flat.
+pub fn App.arrange_files(mut a: App, area: hotfoot.repo.Area) {
+    let files: Vec<u64> = []
+    for i in 0..a.repo.files.len() { if a.repo.files[i].area == area { files.push(i) } }
+    if a.flat {
+        for i in files { a.add_file(i, Nest {}) }
+        return
+    }
+    let paths: Vec<(str, u64)> = []
+    for i in files { paths.push((a.repo.files[i].path.clone(), i)) }
+    paths.sort_by { x, y => x.0.cmp(y.0) }
+    a.grow(area, paths, Nest {})
+}
+
+priv fn App.add_file(mut a: App, i: u64, nest: Nest) {
+    a.nests[i] = nest
+    a.lines.push(.Item(a.entries.len()))
+    a.entries.push(.File(i))
+}
+
+/// Lists `paths`, which are sorted and share the first `nest.from` bytes.
+priv fn App.grow(mut a: App, area: hotfoot.repo.Area, paths: Vec<(str, u64)>, nest: Nest) {
+    let i: u64 = 0
+    while i < paths.len() {
+        let end = folder_end(paths[i].0, nest.from)
+        let same: Vec<(str, u64)> = []
+        for k in i..paths.len() {
+            if end == 0 || !paths[k].0.starts_with(paths[i].0[0..end]) { break }
+            same.push(paths[k].clone())
+        }
+        if end == 0 { a.add_file(paths[i].1, nest); i += 1; continue }
+        i += same.len()
+        // Folders that hold nothing but one folder are one row.
+        loop {
+            let deeper = folder_end(same[0].0, end)
+            if deeper == 0 || same.find_index({ s => !s.0.starts_with(same[0].0[0..deeper]) }) is .Some(_) { break }
+            end = deeper
+        }
+        let inside: Vec<u64> = []
+        for s in same { inside.push(s.1) }
+        let d = Dir { area, path: same[0].0[0..end].clone(), from: nest.from, depth: nest.depth, files: inside }
+        let folded = a.is_folded(d)
+        a.lines.push(.Item(a.entries.len()))
+        a.entries.push(.Dir(a.dirs.len()))
+        a.dirs.push(d)
+        if !folded { a.grow(area, same, Nest { depth: nest.depth + 1, from: end }) }
+    }
+}
+
+/// Where the next folder in `path` after `from` ends, or 0 when only the file's name is left.
+priv fn folder_end(path: str, from: u64) -> u64 {
+    let slash = path[from..].find("/") ?? return 0
+    from + slash + 1
+}
+
+/// Folds or unfolds a folder.
+pub fn App.fold(mut a: App, i: u64) {
+    let key = "${a.dirs[i].area}:${a.dirs[i].path}"
+    if a.folded.contains(key) { let _ = a.folded.remove(key) } else { let _ = a.folded.insert(key) }
+    a.rearrange()
+}
+
+/// Switches between folders and a flat list.
+pub fn App.flatten(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    let first: Option<u64> = if a.selected() is .Some(.Dir(i)) { .Some(a.dirs[i].files[0]) } else { .None }
+    a.flat = !a.flat
+    a.rearrange()
+    if first is .Some(f) && a.entries.find_index({ e => e is .File(i) && i == f }) is .Some(at) { a.select(at) }
+    a.say(if a.flat { "Files in one list" } else { "Files in folders" })
+}
+
+/// The arguments that name the files in a folder, with the old names of renamed ones.
+pub fn App.paths_in(a: App, d: Dir, untracked: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in d.files {
+        if a.repo.files[i].status == '?' && !untracked { continue }
+        if a.repo.files[i].from.len() > 0 { out.push(a.repo.files[i].from.clone()) }
+        out.push(a.repo.files[i].path.clone())
+    }
+    out
+}
+
+/// Stages or unstages every file in a folder.
+pub fn App.toggle_dir(mut a: App, i: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let d = a.dirs[i].clone()
+    if d.area == .Conflicted { a.complain("Stage files with conflicts one at a time"); return }
+    let args: Vec<str> = if d.area == .Staged {
+        if a.repo.commits.len() == 0 { ["--literal-pathspecs", "rm", "--cached", "--quiet", "--"] } else { ["--literal-pathspecs", "restore", "--staged", "--"] }
+    } else {
+        ["--literal-pathspecs", "add", "--"]
+    }
+    // A rename that isn't staged has no old name that git could add.
+    if d.area == .Staged { args.append_move(a.paths_in(d, true)) } else { for k in d.files { args.push(a.repo.files[k].path.clone()) } }
+    if a.git(args) { a.refresh() }
+}

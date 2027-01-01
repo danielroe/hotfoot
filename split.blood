@@ -1,0 +1,158 @@
+/// Taking a commit apart: moving some of its changes to a commit of their own, or back to staged.
+///
+/// The trees are made in an index of their own, so the files and the real index aren't touched, and
+/// the newer of the two commits has the same files as the commit it came from.
+namespace hotfoot.app
+
+/// Asks what to do with the picked changes of the commit in the diff.
+pub fn App.ask_split(mut a: App) {
+    if !a.on_branch() { return }
+    let .Some(.Commit(i)) = a.selected() else { return }
+    let rows = a.picked()
+    if !a.has_change(rows) { a.complain("Move to a changed line: n goes to the next one"); return }
+    let c = a.repo.commits[i].clone()
+    if a.rewritable(c.hash, 0) is .None { return }
+    let count: u64 = 0
+    for k in 0..rows.len() { if rows[k] && a.diff.rows[k].kind is .Add | .Del { count += 1 } }
+    let choices: Vec<hotfoot.pick.Choice> = [choice('b', "into a new commit before it"), choice('a', "into a new commit after it")]
+    if i == 0 { choices.push(choice('u', "out of the commit, and keep them staged")) }
+    let lines = if count == 1 { "1 line" } else { "$count lines" }
+    a.mode = .Menu { title: "Move $lines of ${c.short()}${if c.pushed() { " (pushed)" } else { "" }}", choices, menu: .Split(c.hash) }
+}
+
+pub fn App.split_action(mut a: App, hash: str, key: u8) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if key == 'u' { return a.take_out(hash) }
+    let purpose = Purpose.Split { hash: hash.clone(), before: key == 'b' }
+    a.mode = .Ask {
+        label: if key == 'b' { "Message for the commit before" } else { "Message for the commit after" },
+        input: hotfoot.input.Input.of(a.draft(purpose)), purpose,
+    }
+    .None
+}
+
+/// Runs git with an index of its own, and answers what it wrote, or `None` when it failed.
+priv fn App.aside(a: App, index_file: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let argv: Vec<str> = ["/usr/bin/env", "GIT_INDEX_FILE=$index_file", "git"]
+    for w in args { argv.push(w.clone()) }
+    try { .Some(std.sys.Process.run(hotfoot.repo.program(a.repo.root, argv))?.stdout.trim().clone()) } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None,
+    }
+}
+
+/// The files of a commit without the picked changes, or of its parent with them.
+priv fn App.partial_tree(mut a: App, hash: str, parent: str, without: bool) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let .Some(patch) = a.diff.patch(a.picked(), without) else {
+        a.complain("The file ends without a newline here, so take the whole change")
+        return .None
+    }
+    if !hotfoot.diff.applies(patch) { a.complain("These lines aren't UTF-8, so they can't be moved"); return .None }
+    let file = a.temp_path("patch")
+    let index_file = a.temp_path("index")
+    if (try std.sys.write_text(file, patch)) is .Err(e) { a.complain("Could not write the patch: ${e.kind}"); return .None }
+    let from = if without { hash.clone() } else { parent.clone() }
+    let read = a.aside(index_file, if from.len() == 0 { ["read-tree", "--empty"] } else { ["read-tree", from] })
+    let args: Vec<str> = ["apply", "--cached", "--whitespace=nowarn"]
+    if without { args.push("--reverse") }
+    args.push(file.clone())
+    let tree = if read is .Some(_) && a.aside(index_file, args) is .Some(_) { a.aside(index_file, ["write-tree"]) } else { .None }
+    for p in [file, index_file] {
+        if (try std.sys.Fs.remove(p)) is .Err(e) && e.kind != .NotFound { a.complain("could not remove $p: ${e.kind}") }
+    }
+    if tree is .None { a.complain("git could not take these changes apart from the rest") }
+    tree
+}
+
+pub fn App.split(mut a: App, hash: str, subject: str, before: bool) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Some(i) = a.rewritable(hash, 0) else { return .None }
+    let parent = a.read(["show", "-s", "--format=%P", "$hash"])
+    let .Some(part) = a.partial_tree(hash, parent, !before) else { return .None }
+    let full = a.read(["rev-parse", "$hash^{tree}"])
+    let bare = if parent.len() > 0 { a.read(["rev-parse", "$parent^{tree}"]) } else { "" }
+    if part == full || part == bare { a.complain("That is the whole commit"); return .None }
+
+    let under: Vec<str> = if parent.len() > 0 { [parent] } else { [] }
+    let steps: Vec<Step> = []
+    if before {
+        steps.push(Step { task: .Split, argv: a.fresh_commit(part, under, subject), capture: "{lower}" })
+        let .Some(argv) = a.same_commit(full, ["{lower}"], hash) else { return .None }
+        steps.push(Step { task: .Split, argv, capture: "{upper}" })
+    } else {
+        let .Some(argv) = a.same_commit(part, under, hash) else { return .None }
+        steps.push(Step { task: .Split, argv, capture: "{lower}" })
+        steps.push(Step { task: .Split, argv: a.fresh_commit(full, ["{lower}"], subject), capture: "{upper}" })
+    }
+    if i == 0 {
+        steps.push(act(.Split, ["git", "reset", "--soft", "{upper}"]))
+    } else {
+        steps.push(act(.Rebase, [
+            "git", "-c", "core.editor=true", "-c", "rebase.autosquash=false", "rebase", "--autostash", "--update-refs", "--onto", "{upper}", "$hash",
+        ]))
+    }
+    for line in a.read(["for-each-ref", "--format=%(refname)", "--points-at", "$hash", "refs/heads"]).split("\n") {
+        if line.len() > 0 && line != "refs/heads/${a.repo.branch}" { steps.push(act(.Split, ["git", "update-ref", "$line", "{upper}", "$hash"])) }
+    }
+    a.begin(steps, "Split ${hash[0..7]}")
+}
+
+/// Takes the picked changes out of the last commit and leaves them staged.
+priv fn App.take_out(mut a: App, hash: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let parent = a.read(["show", "-s", "--format=%P", "$hash"])
+    let .Some(part) = a.partial_tree(hash, parent, true) else { return .None }
+    if parent.len() > 0 && part == a.read(["rev-parse", "$parent^{tree}"]) { a.complain("That is the whole commit: press U to uncommit it"); return .None }
+    let .Some(argv) = a.same_commit(part, if parent.len() > 0 { [parent] } else { [] }, hash) else { return .None }
+    a.begin([
+        Step { task: .Split, argv, capture: "{upper}" },
+        act(.Split, ["git", "reset", "--soft", "{upper}"]),
+    ], "Took changes out of ${hash[0..7]}")
+}
+
+// Making commits from trees
+
+priv fn App.signing(a: App) -> bool needs { std.sys.Process } { a.read(["config", "--type=bool", "commit.gpgsign"]) == "true" }
+
+priv fn App.commit_tree(a: App, mut argv: Vec<str>, tree: str, parents: Vec<str>) needs { std.sys.Process } {
+    for w in ["git", "commit-tree"] { argv.push(w.clone()) }
+    if a.signing() { argv.push("-S") }
+    for p in parents { argv.push("-p"); argv.push(p.clone()) }
+    argv.push(tree.clone())
+}
+
+priv fn App.fresh_commit(a: App, tree: str, parents: Vec<str>, subject: str) -> Vec<str> needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    a.commit_tree(mut argv, tree, parents)
+    argv.push("-m")
+    argv.push(subject.clone())
+    argv
+}
+
+/// The command that makes a commit with the message and author of `like`.
+pub fn App.same_commit(mut a: App, tree: str, parents: Vec<str>, like: str) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Fs } {
+    let message = a.temp_path("message")
+    if (try std.sys.write_text(message, "${a.read(["show", "-s", "--format=%B", "$like"])}\n")) is .Err(e) { a.complain("Could not write the message: ${e.kind}"); return .None }
+    a.note_temp(message)
+    let who = hotfoot.repo.stdout_of(a.repo.root, ["show", "-s", "--format=%an%n%ae%n%aI", "$like"]).trim_end().split("\n")
+    if who.len() != 3 { a.complain("git could not read ${like[0..7]}"); return .None }
+    let argv: Vec<str> = ["/usr/bin/env", "GIT_AUTHOR_NAME=${who[0]}", "GIT_AUTHOR_EMAIL=${who[1]}", "GIT_AUTHOR_DATE=${who[2]}"]
+    a.commit_tree(mut argv, tree, parents)
+    argv.push("-F")
+    argv.push(message)
+    .Some(argv)
+}
+
+// Uncommitting
+
+/// Asks to take back the selected commit and those above it, or else the last one.
+pub fn App.ask_uncommit(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    if !a.on_branch() { return .None }
+    let i: u64 = if a.selected() is .Some(.Commit(k)) { k } else { 0 }
+    if i >= a.repo.commits.len() { a.complain("There is no commit to take back"); return .None }
+    let c = a.repo.commits[i].clone()
+    if a.rewritable(c.hash, 0) is .None { return .None }
+    if c.parents == 0 { a.complain("The first commit can't be taken back"); return .None }
+    let going: Vec<str> = []
+    for k in 0..i + 1 { going.push(a.repo.commits[k].hash.clone()) }
+    a.foresee(going)
+    let more = if i == 0 { "" } else if i == 1 { " and the commit above it" } else { " and the $i commits above it" }
+    a.run_or_ask(c.pushed(), "Uncommit ${c.short()} ${c.subject}$more (pushed)? Everything in them stays staged",
+        [act(.Uncommit, ["git", "reset", "--soft", "${c.hash}^"])], "Uncommitted ${c.short()}")
+}

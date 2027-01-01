@@ -1,0 +1,113 @@
+/// The conflicts that git leaves in a file, as rows with one block for each side.
+namespace hotfoot.diff
+
+/// One side of a conflict: the first is above the `=======`.
+@derive(Copy, Eq, Show)
+pub struct Side {
+    pub clash: u64
+    pub second: bool
+}
+
+/// Where the markers of one conflict are, as indexes of lines, and what git wrote beside them.
+pub struct Clash {
+    pub start: u64
+    /// Where the common ancestor starts, which git only writes in some styles.
+    pub base: u64
+    pub middle: u64
+    pub end: u64
+    pub first: str
+    pub second: str
+}
+
+const AROUND: u64 = 3
+
+/// The marker that `line` is, or 0.
+priv fn marker(line: str) -> u8 {
+    if line.len() < 7 { return 0 }
+    let m = line.byte(0)
+    if m != '<' && m != '|' && m != '=' && m != '>' { return 0 }
+    for i in 1..7 { if line.byte(i) != m { return 0 } }
+    let rest = line[7..].trim_end().clone()
+    if rest.len() > 0 && (m == '=' || !line[7..].starts_with(" ")) { 0 } else { m }
+}
+
+/// The conflicts in `lines`, or nothing when there are none or the markers don't match up.
+pub fn clashes(lines: Vec<str>) -> Vec<Clash> {
+    let out: Vec<Clash> = []
+    let open = Clash { start: 0, base: 0, middle: 0, end: 0, first: "", second: "" }
+    let at: u8 = '>'
+    for i in 0..lines.len() {
+        let m = marker(lines[i])
+        if m == 0 { continue }
+        match m {
+            '<' if at == '>' => open = Clash { start: i, base: 0, middle: 0, end: 0, first: lines[i][7..].trim().clone(), second: "" },
+            '|' if at == '<' => open.base = i,
+            '=' if at == '<' || at == '|' => { open.middle = i; if open.base == 0 { open.base = i } }
+            '>' if at == '=' => { open.end = i; open.second = lines[i][7..].trim().clone(); out.push(open.clone()) }
+            _ => return [],
+        }
+        at = m
+    }
+    if at == '>' { out } else { [] }
+}
+
+/// The conflicts of `text` with a few lines around each. `names` has what to call the two sides.
+pub fn lay_out(text: str, path: str, names: Vec<(str, str)>) -> Diff {
+    let d = Diff { rows: [Row { kind: .File, text: path.clone() }] }
+    let lines = text.split("\n")
+    let all = clashes(lines)
+    let lexer = syntax.start(language(path))
+    let lexed: u64 = 0
+    let shown: u64 = 0
+    for n in 0..all.len() {
+        let c = all[n].clone()
+        d.hunks.push(Hunk { path: path.clone(), header: "", old: c.start + 1, new: c.start + 1 })
+        d.rows.push(Row { kind: .Hunk, text: if all.len() == 1 { "Conflict" } else { "Conflict ${n + 1} of ${all.len()}" }, new: c.start + 1, hunk: .Some(n) })
+        let before = std.num.max<u64>(shown, std.u64.saturating_sub(c.start, AROUND))
+        let next = if n + 1 < all.len() { all[n + 1].start } else { lines.len() }
+        let after = std.num.min<u64>(next, c.end + 1 + AROUND)
+        for i in before..after {
+            let skipped: Vec<syntax.Span> = []
+            while lexed < i {
+                if marker(lines[lexed]) == 0 && lines[lexed].len() <= LONGEST_COLOURED { syntax.lex_line(mut lexer, lines[lexed], mut skipped) }
+                lexed += 1
+            }
+            lexed = i + 1
+            if i == c.start || i == c.middle {
+                let second = i == c.middle
+                d.rows.push(Row { kind: .Side, text: if second { names[n].1.clone() } else { names[n].0.clone() }, new: i + 1, hunk: .Some(n), side: .Some(Side { clash: n, second }) })
+                continue
+            }
+            if i == c.end || (i >= c.base && i < c.middle) { continue }
+            // What follows the last line break is no line.
+            if i + 1 == lines.len() && lines[i].len() == 0 { continue }
+            let row = Row { kind: .Context, text: lines[i].clone(), new: i + 1, old: i + 1, hunk: .Some(n) }
+            if i > c.start && i < c.base { row.kind = .Ours; row.side = .Some(Side { clash: n, second: false }) }
+            if i > c.middle && i < c.end { row.kind = .Theirs; row.side = .Some(Side { clash: n, second: true }) }
+            colour(mut lexer, mut row)
+            d.rows.push(row)
+        }
+        shown = after
+    }
+    d
+}
+
+/// `text` with only the `chosen` sides of the conflicts that have one chosen. The others stay.
+pub fn settle(text: str, chosen: Vec<Side>) -> str {
+    let lines = text.split("\n")
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let all = clashes(lines)
+    for n in 0..all.len() {
+        let c = all[n].clone()
+        let first = chosen.contains(Side { clash: n, second: false })
+        let second = chosen.contains(Side { clash: n, second: true })
+        if !first && !second { continue }
+        for i in at..c.start { out.push(lines[i].clone()) }
+        if first { for i in c.start + 1..c.base { out.push(lines[i].clone()) } }
+        if second { for i in c.middle + 1..c.end { out.push(lines[i].clone()) } }
+        at = c.end + 1
+    }
+    for i in at..lines.len() { out.push(lines[i].clone()) }
+    std.text.join(out, "\n")
+}

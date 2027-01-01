@@ -1,0 +1,85 @@
+namespace hotfoot.stash_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+test "stashes stay hidden when empty and can be pushed, previewed, applied, popped and dropped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        assert a.repo.stashes.len() == 0
+        assert a.entries.find_index({ e => e is .Stash(_) | .Stashes }) is .None
+        a.stashes_open = true
+
+        std.sys.write_text("$work/a.txt", "stashed change\n")?
+        a.refresh()
+        hotfoot.history_tests.press(mut a, "Zwip work\n")?
+        assert !a.failed && a.repo.stashes.len() == 1
+        assert a.repo.stashes[0].subject.contains("wip work")
+        assert a.repo.files.len() == 0
+
+        let .Some(idx) = a.entries.find_index({ e => e is .Stash(0) }) else { assert false; return }
+        a.select(idx)
+        a.catch_up()
+        assert a.diff_text.contains("+stashed change") && a.diff.rows[0].text == "a.txt"
+
+        hotfoot.history_tests.press(mut a, " a")?
+        assert !a.failed && a.repo.stashes.len() == 1
+        assert std.sys.Fs.read_text("$work/a.txt")? == "stashed change\n"
+
+        let _ = git(work, ["checkout", "--", "a.txt"])
+        a.refresh()
+        let .Some(idx2) = a.entries.find_index({ e => e is .Stash(0) }) else { assert false; return }
+        a.select(idx2)
+        hotfoot.history_tests.press(mut a, " p")?
+        assert !a.failed && a.repo.stashes.len() == 0
+        assert std.sys.Fs.read_text("$work/a.txt")? == "stashed change\n"
+
+        hotfoot.history_tests.press(mut a, "Z\n")?
+        assert !a.failed && a.repo.stashes.len() == 1
+        let .Some(idx3) = a.entries.find_index({ e => e is .Stash(0) }) else { assert false; return }
+        a.select(idx3)
+        hotfoot.history_tests.press(mut a, "dy")?
+        assert !a.failed && a.repo.stashes.len() == 0
+    }
+}
+
+test "many stashes are one row, which lists them when asked and is found by what they say" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        for n in ["red", "green", "blue"] {
+            std.sys.write_text("$work/a.txt", "$n\n")?
+            let _ = git(work, ["stash", "push", "-m", "$n one"])
+        }
+        a.refresh()
+        assert a.entries.find_index({ e => e is .Stashes }) == .Some(0) && a.entries.find_index({ e => e is .Stash(_) }) is .None
+        assert !(a.selected() is .Some(.Stashes))
+        for c in b"/green" { let _ = a.key(.Changes, c.to_u32(), 0) }
+        assert a.selected() is .Some(.Stashes) && a.diff.rows.len() == 3 && a.diff.rows[1].text.contains("green one")
+        let _ = a.key(.Changes, terminal.KEY_ENTER, 0)
+        hotfoot.history_tests.press(mut a, "\n")?
+        assert a.entries[3] is .Stash(2) && a.selected() is .Some(.Stashes)
+        hotfoot.history_tests.press(mut a, " ")?
+        assert a.entries.find_index({ e => e is .Stash(_) }) is .None
+    }
+}
+
+test "background poll notices an externally dropped stash" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let work = "${t.path()}/work"
+        std.sys.write_text("$work/a.txt", "saved work\n")?
+        let _ = git(work, ["stash", "push", "-m", "saved"])
+        a.refresh()
+        assert a.repo.stashes.len() == 1
+        let _ = git(work, ["stash", "drop", "stash@{0}"])
+        hotfoot.history_tests.poll_once(mut a)?
+        assert a.repo.stashes.len() == 0
+    }
+}

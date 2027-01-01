@@ -1,0 +1,127 @@
+/// Reading what a command said when it failed: the line that tells why, and the files it names.
+namespace hotfoot.app
+
+/// A file and a line that a row of the output names.
+pub struct Place {
+    pub row: u64
+    pub path: str
+    pub line: u64
+}
+
+const MOST_READ: u64 = 5000
+/// What git and package managers say around the reason.
+const AROUND: [str; 7] = ["To ", "hint:", "error: failed to push some refs", "> ", "$$ ", "husky", "Everything up-to-date"]
+const TELLING: [str; 8] = ["error", "fail", "reject", "denied", "fatal", "not ", "\u{2716}", "\u{2717}"]
+const OPENERS: [str; 6] = ["remote:", "error:", "fatal:", "ERROR:", "!", "##[error]"]
+
+/// `text` without colours and other control sequences.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pending = ansi.Pending.None
+    ansi.strip_into(std.bytes.of_str(text), mut pending, .All, mut out)
+    std.text.from_utf8_lossy(out.view_of()).replace("\r\n", "\n")
+}
+
+/// The line that says why a command failed, or nothing.
+pub fn reason(text: str) -> str {
+    let first = ""
+    for line in text.split("\n") {
+        let said = line.trim().clone()
+        if said.len() == 0 || AROUND.find_index({ a => said.starts_with(a) }) is .Some(_) { continue }
+        for o in OPENERS { if said.starts_with(o) { said = said[o.len()..].trim().clone() } }
+        if said.len() == 0 { continue }
+        let low = std.text.lower(line)
+        if TELLING.find_index({ t => low.contains(t) }) is .Some(_) { return said }
+        if first.len() == 0 { first = said }
+    }
+    first
+}
+
+/// A path with a line after it, such as `src/a.ts:2:5` or `src/a.ts(2,5)`.
+pub fn place_in(word: str) -> Option<(str, u64)> {
+    let w = word.trim_matches("'").trim_matches("\"").trim_matches("`").trim_matches(",").clone()
+    for i in 1..w.len() {
+        if w.byte(i) != ':' && w.byte(i) != '(' { continue }
+        let to = i + 1
+        while to < w.len() && w.byte(to) >= '0' && w.byte(to) <= '9' { to += 1 }
+        let line: Option<u64> = try std.num.parse_u64(w[i + 1..to])
+        if line is .Some(n) && n > 0 {
+            let from = if w.starts_with("(") { 1u64 } else { 0u64 }
+            return if from < i { .Some((w[from..i].clone(), n)) } else { .None }
+        }
+    }
+    .None
+}
+
+/// The files of this repository that `rows` name with a line.
+pub fn App.find_places(a: App, rows: Vec<hotfoot.diff.Row>) -> Vec<Place> needs { std.sys.Fs } {
+    let out: Vec<Place> = []
+    let known: Map<str, bool> = Map.new()
+    // Linters name a file on a line of its own, and the lines under it have only numbers.
+    let above = ""
+    for i in 0..std.num.min<u64>(rows.len(), MOST_READ) {
+        let text = rows[i].text.trim().clone()
+        if text.len() == 0 { continue }
+        let words = text.split(" ")
+        if words.len() == 1 && place_in(text) is .None {
+            let path = a.in_repo(text)
+            above = if path.len() > 0 && a.is_file(path, mut known) { path } else { "" }
+            continue
+        }
+        if above.len() > 0 && text.byte(0) >= '0' && text.byte(0) <= '9' && place_in("x:${words[0]}") is .Some((_, line)) {
+            out.push(Place { row: i, path: above.clone(), line })
+            continue
+        }
+        for w in words {
+            let .Some((path, line)) = place_in(w) else { continue }
+            let inside = a.in_repo(path)
+            if inside.len() > 0 && a.is_file(inside, mut known) { out.push(Place { row: i, path: inside, line }); break }
+        }
+    }
+    out
+}
+
+/// `path` from the top of the repository, or nothing when it is elsewhere.
+priv fn App.in_repo(a: App, path: str) -> str {
+    let p = path.strip_prefix("./") ?? path.clone()
+    if p.starts_with("${a.repo.root}/") { return p[a.repo.root.len() + 1..].clone() }
+    if p.starts_with("/") || p.contains("://") || p.starts_with("../") { "" } else { p }
+}
+
+priv fn App.is_file(a: App, path: str, mut known: Map<str, bool>) -> bool needs { std.sys.Fs } {
+    if known.lookup(path) is .Some(yes) { return yes }
+    let yes = (try std.sys.Fs.stat("${a.repo.root}/$path")) is .Ok(st) && st.kind == .File
+    known.insert(path.clone(), yes)
+    yes
+}
+
+/// Fills the diff pane with what a command said, until the selection moves.
+pub fn App.hold(mut a: App, text: str) needs { std.sys.Fs } {
+    a.shown = ""
+    a.set_diff("")
+    a.diff.rows = hotfoot.diff.note(text)
+    a.places = a.find_places(a.diff.rows)
+    a.holding = true
+}
+
+/// The place that `e` opens: the one at the cursor of the diff pane, or else the first.
+pub fn App.place_to_open(a: App, pane: Pane) -> Option<Place> {
+    if !a.is_holding() || a.places.len() == 0 { return .None }
+    if pane == .Diff && a.places.find_index({ p => p.row == a.diff_cursor }) is .Some(i) { return .Some(a.places[i].clone()) }
+    .Some(a.places[0].clone())
+}
+
+/// What `gh run view --log-failed` says without the job, the step and the time that begin every line.
+pub fn log_lines(text: str) -> str {
+    let out: Vec<str> = []
+    let under = ""
+    for line in text.split("\n") {
+        let f = line.splitn("\t", 3)
+        if f.len() < 3 { out.push(line.clone()); continue }
+        let step = "${f[0]} / ${f[1]}"
+        if step != under { if out.len() > 0 { out.push("") }; out.push(step.clone()); under = step }
+        let said = (f[2].strip_prefix("\u{feff}") ?? f[2].clone()).splitn(" ", 2)
+        out.push(if said.len() == 2 && said[0].ends_with("Z") && said[0].contains("T") { said[1].clone() } else { f[2].clone() })
+    }
+    std.text.join(out, "\n")
+}

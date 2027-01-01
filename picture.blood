@@ -1,0 +1,238 @@
+/// Changed images, before and after, drawn with the Kitty graphics protocol.
+namespace hotfoot.picture
+
+/// The most rows that a pair of images takes up in the diff.
+pub const ROWS: u64 = 14
+const LARGEST_FILE: u64 = 50_000_000
+/// A PNG up to this size goes to the terminal as it is. Anything else is made smaller first.
+const LARGEST_SENT: u64 = 2_000_000
+const LARGEST_SIDE: u32 = 1600
+const LARGEST_SVG: u64 = 4_000_000
+const DRAWN_SIDE: u64 = 1200
+const LARGEST_COMPARED: u64 = 8_000_000
+/// How far a small image, such as an icon, is scaled up.
+const LARGEST_ZOOM: f64 = 4.0
+const CHUNK: u64 = 4096
+/// Images a terminal is left holding before it is told to drop them.
+const MOST_SENT: u64 = 40
+
+/// The size of a character cell in pixels.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub w: u32 = 8
+    pub h: u32 = 16
+}
+
+pub struct Picture {
+    pub id: u32
+    pub png: Vec<u8>
+    /// The size sent, and the size and weight of the file it was read from.
+    pub w: u32
+    pub h: u32
+    pub file_w: u32
+    pub file_h: u32
+    pub bytes: u64
+}
+
+pub struct Pair {
+    pub old: Option<Picture>
+    pub new: Option<Picture>
+    pub caption: str
+    /// The rows it takes up in the diff on screen.
+    pub rows: u64 = ROWS
+}
+
+/// The rows that both images fit in when each has `cols` columns.
+pub fn Pair.rows_in(p: Pair, cols: u64, cell: Cell) -> u64 {
+    let most: u64 = 1
+    for side in [p.old.clone(), p.new.clone()] {
+        if side is .Some(q) && place(q, 0, 0, cols, 0, ROWS, cell) is .Some(at) { most = std.num.max<u64>(most, at.rows) }
+    }
+    most
+}
+
+/// A part of an image on screen: where its first cell is, the cells it covers, and the pixels
+/// shown there.
+@derive(Copy, Eq)
+pub struct Placement {
+    pub id: u32
+    pub x: u64
+    pub y: u64
+    pub cols: u64
+    pub rows: u64
+    pub w: u32
+    pub top: u32
+    pub height: u32
+    /// The width in cells is what limits the size. The terminal is told only the limiting side, so
+    /// that it keeps the image's shape.
+    pub by_width: bool
+}
+
+/// Whether a file's name says that it is an image that can be read here.
+pub fn is_image(path: str) -> bool {
+    let dot = path.rfind(".") ?? return false
+    match std.text.lower(path[dot + 1..]) {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "qoi" | "tif" | "tiff" | "svg" => true,
+        _ => false,
+    }
+}
+
+priv fn id_of(bytes: [u8]) -> u32 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes { h = std.u64.wrapping_mul(h ^ b.to_u64(), 0x100000001b3) }
+    ((h & 0x7fffffff) | 1).to_u32()
+}
+
+priv fn read_decoded(bytes: [u8]) -> Option<(Picture, Option<image.Image>)> {
+    if bytes.len() == 0 || bytes.len() > LARGEST_FILE { return .None }
+    let caps = image.Caps.default()
+    let .Some(info) = image.probe(bytes, caps) else { return draw(bytes) }
+    if info.format is .Png && bytes.len() <= LARGEST_SENT && info.w <= LARGEST_SIDE && info.h <= LARGEST_SIDE {
+        return .Some((Picture { id: id_of(bytes), png: bytes.to_vec(), w: info.w, h: info.h, file_w: info.w, file_h: info.h, bytes: bytes.len() }, .None))
+    }
+    try {
+        let whole = image.decode(bytes, caps)?
+        let longest = std.num.max<u32>(whole.w, whole.h)
+        let sent = if longest > LARGEST_SIDE {
+            let scale = LARGEST_SIDE.to_f64() / longest.to_f64()
+            image.resize(whole, side(whole.w, scale), side(whole.h, scale))?
+        } else {
+            whole
+        }
+        let (w, h) = (sent.w, sent.h)
+        let png = image.png_encode(sent)?
+        .Some((Picture { id: id_of(bytes), png, w, h, file_w: info.w, file_h: info.h, bytes: bytes.len() }, .Some(sent)))
+    } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+}
+
+/// Draws an SVG at up to `LARGEST_ZOOM` times its size.
+priv fn draw(bytes: [u8]) -> Option<(Picture, Option<image.Image>)> {
+    // The renderer draws an empty page for text that is no SVG, or that is cut short.
+    if bytes.len() > LARGEST_SVG { return .None }
+    let text = std.text.from_utf8_lossy(bytes)
+    if !text.contains("<svg") || !text.contains("</svg>") { return .None }
+    try {
+        let own = svg.render(bytes, 0, 0)?
+        let longest = std.num.max<u64>(own.width, own.height)
+        if longest == 0 { return .None }
+        let scale = std.num.clamp<u64>(DRAWN_SIDE / longest, 1, LARGEST_ZOOM.to_u64())
+        let (w, h) = (own.width.to_u32(), own.height.to_u32())
+        let s = if scale > 1 { svg.render(bytes, own.width * scale, own.height * scale)? } else { own }
+        let (sw, sh) = (s.width.to_u32(), s.height.to_u32())
+        let whole = image.Image { w: sw, h: sh, pixels: s.pixels }
+        let png = image.png_encode(whole)?
+        .Some((Picture { id: id_of(bytes), png, w: sw, h: sh, file_w: w, file_h: h, bytes: bytes.len() }, .Some(whole)))
+    } catch {
+        svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded
+            | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None,
+    }
+}
+
+priv fn side(n: u32, scale: f64) -> u32 { std.num.max<u32>((n.to_f64() * scale).to_u32(), 1) }
+
+/// Pairs an image's two versions, either of which can be missing.
+pub fn pair(old: [u8], new: [u8]) -> Pair {
+    let (a, a_img): (Option<Picture>, Option<image.Image>) = match read_decoded(old) { .Some((p, img)) => (.Some(p), img), .None => (.None, .None) }
+    let (b, b_img): (Option<Picture>, Option<image.Image>) = match read_decoded(new) { .Some((p, img)) => (.Some(p), img), .None => (.None, .None) }
+    let caption = "${describe(a, old, "added")}  \u{2192}  ${describe(b, new, "deleted")}"
+    if a is .Some(p) && b is .Some(q) && p.file_w == q.file_w && p.file_h == q.file_h && p.file_w.to_u64() * p.file_h.to_u64() <= LARGEST_COMPARED {
+        if p.w == q.w && p.h == q.h && changed(p.png, a_img, q.png, b_img) is .Some(text) { caption.push("   $text") }
+    }
+    Pair { old: a, new: b, caption }
+}
+
+priv fn describe(p: Option<Picture>, bytes: [u8], missing: str) -> str {
+    if p is .Some(q) { "${q.file_w}\u{d7}${q.file_h} ${weight(q.bytes)}" }
+    else if bytes.len() == 0 { "($missing)" }
+    else { "(can't be shown) ${weight(bytes.len())}" }
+}
+
+pub fn weight(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let tenths = if bytes < 1_000_000 { bytes / 100 } else { bytes / 100_000 }
+    "${tenths / 10}.${tenths % 10} ${if bytes < 1_000_000 { "kB" } else { "MB" }}"
+}
+
+priv fn changed(old: [u8], old_img: Option<image.Image>, new: [u8], new_img: Option<image.Image>) -> Option<str> {
+    try {
+        let a = match old_img { .Some(img) => img, .None => image.decode(old, image.Caps.default())? }
+        let b = match new_img { .Some(img) => img, .None => image.decode(new, image.Caps.default())? }
+        let r = image.diff(a, b, image.DiffOptions.exact())?
+        if r.mismatched == 0 { return .Some("same pixels") }
+        let share = r.mismatched * 1000 / std.num.max<u64>(r.total_pixels(), 1)
+        .Some(if share == 0 { "under 0.1% of pixels differ" } else { "${share / 10}.${share % 10}% of pixels differ" })
+    } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+}
+
+/// Where an image goes in `cols` columns from `x`, when only its rows `from..to` of `rows` are on
+/// screen, the first of them at row `y`. `None` when nothing of it shows.
+pub fn place(p: Picture, x: u64, y: u64, cols: u64, from: u64, to: u64, cell: Cell, rows: u64 = ROWS) -> Option<Placement> {
+    if cols == 0 { return .None }
+    let (cw, ch) = (cell.w.to_f64(), cell.h.to_f64())
+    let across = cols.to_f64() * cw / p.w.to_f64()
+    let down = rows.to_f64() * ch / p.h.to_f64()
+    let zoom = std.num.min<f64>(std.num.min<f64>(across, down), LARGEST_ZOOM)
+    let wide = std.num.clamp<u64>(up(p.w.to_f64() * zoom / cw), 1, cols)
+    let tall = std.num.clamp<u64>(up(p.h.to_f64() * zoom / ch), 1, std.num.max<u64>(rows, 1))
+    let last = std.num.min<u64>(to, tall)
+    if from >= last { return .None }
+    let h = p.h.to_u64()
+    let top = from * h / tall
+    let bottom = std.num.max<u64>(last * h / tall, top + 1)
+    if top >= h { return .None }
+    .Some(Placement { id: p.id, x, y, cols: wide, rows: last - from, w: p.w, top: top.to_u32(), height: (std.num.min<u64>(bottom, h) - top).to_u32(), by_width: across <= down || zoom >= LARGEST_ZOOM })
+}
+
+priv fn up(x: f64) -> u64 {
+    let n = x.to_u64()
+    if n.to_f64() < x { n + 1 } else { n }
+}
+
+/// What one terminal has been sent.
+pub struct Stage {
+    pub sent: Vec<u32> = []
+    pub shown: Vec<Placement> = []
+}
+
+/// Writes what takes the terminal from the images it shows to `wanted`.
+pub fn Stage.show(mut s: Stage, wanted: Vec<Placement>, pairs: Vec<Pair>, mut out: std.bytes.Bytes) {
+    if s.shown == wanted { return }
+    out.push_str("\x1b7")
+    if s.sent.len() > MOST_SENT {
+        out.push_str("\x1b_Ga=d,d=A,q=2\x1b\\")
+        s.sent.clear()
+    } else if s.shown.len() > 0 {
+        out.push_str("\x1b_Ga=d,d=a,q=2\x1b\\")
+    }
+    for i in 0..wanted.len() {
+        let w = wanted[i]
+        if s.sent.find_index({ id => id == w.id }) is .None {
+            if !send(pairs, w.id, mut out) { continue }
+            s.sent.push(w.id)
+        }
+        out.push_str("\x1b[${w.y + 1};${w.x + 1}H\x1b_Ga=p,i=${w.id},p=${i + 1},x=0,y=${w.top},w=${w.w},h=${w.height},${if w.by_width { "c=${w.cols}" } else { "r=${w.rows}" }},C=1,q=2\x1b\\")
+    }
+    out.push_str("\x1b8")
+    s.shown = wanted.clone()
+}
+
+priv fn send(pairs: Vec<Pair>, id: u32, mut out: std.bytes.Bytes) -> bool {
+    for p in pairs {
+        if p.old is .Some(q) && q.id == id { transmit(q, mut out); return true }
+        if p.new is .Some(q) && q.id == id { transmit(q, mut out); return true }
+    }
+    false
+}
+
+priv fn transmit(p: Picture, mut out: std.bytes.Bytes) {
+    let data = std.enc.base64_str(p.png, .Standard)
+    let at: u64 = 0
+    while at < data.len() {
+        let to = std.num.min<u64>(at + CHUNK, data.len())
+        let more: u64 = if to < data.len() { 1 } else { 0 }
+        out.push_str(if at == 0 { "\x1b_Ga=t,f=100,i=${p.id},q=2,m=$more;" } else { "\x1b_Gm=$more,q=2;" })
+        out.push_str(data[at..to])
+        out.push_str("\x1b\\")
+        at = to
+    }
+}

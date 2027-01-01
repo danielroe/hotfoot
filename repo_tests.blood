@@ -1,0 +1,85 @@
+namespace hotfoot.repo_tests
+
+test "status splits staged, unstaged, untracked, renamed and conflicted files" {
+    let s = hotfoot.repo.Snapshot {}
+    hotfoot.repo.parse_status("# branch.oid abc\0# branch.head feat/x\0# branch.upstream origin/feat/x\0# branch.ab +2 -1\01 MM N... 100644 100644 100644 a b src/both.ts\02 R. N... 100644 100644 100644 a b R100 new name.ts\0old name.ts\0u UU N... 1 2 3 4 a b c clash.ts\0? notes.md\0", mut s)
+    assert s.branch == "feat/x"
+    assert s.upstream == "origin/feat/x"
+    assert s.to_push == 2 && s.to_pull == 1
+    assert s.files.len() == 5
+    assert s.files[0].path == "clash.ts" && s.files[0].area == .Conflicted
+    assert s.files[1].path == "src/both.ts" && s.files[1].area == .Unstaged
+    assert s.files[2].path == "notes.md" && s.files[2].status == '?'
+    assert s.files[3].path == "src/both.ts" && s.files[3].area == .Staged
+    assert s.files[4].path == "new name.ts" && s.files[4].from == "old name.ts"
+}
+
+const HASH_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const HASH_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+test "a commit is signed when its object has a signature header" {
+    let signed = "$HASH_A\ntree t\nparent p\nauthor Daniel Roe <d@r.dev> 1700000000 +0000\ncommitter x <x> 1 +0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n abc\n -----END SSH SIGNATURE-----\n\n    fix: one\n\n    gpgsig in the body\n\0"
+    let plain = "$HASH_B\ntree t\nauthor A <a@b> 5 +0000\ncommitter x <x> 1 +0000\n\n    gpgsig is only a word here\n\0"
+    let c = hotfoot.repo.parse_commits("$signed$plain")
+    assert c.len() == 2
+    assert c[0].signature == .Signed && c[0].subject == "fix: one"
+    assert c[0].author == "Daniel Roe" && c[0].time == 1700000000 && c[0].parents == 1
+    assert c[1].signature == .Unsigned && c[1].parents == 0
+}
+
+test "a check marks good and bad signatures and leaves unknown ones as signed" {
+    let s = hotfoot.repo.Snapshot {
+        commits: [
+            hotfoot.repo.Commit { hash: "a", signature: .Signed },
+            hotfoot.repo.Commit { hash: "b", signature: .Signed },
+            hotfoot.repo.Commit { hash: "c", signature: .Signed },
+        ],
+    }
+    hotfoot.repo.apply_checks("a G\nb B\nc E\n", mut s)
+    assert s.commits[0].signature == .Good
+    assert s.commits[1].signature == .Bad
+    assert s.commits[2].signature == .Signed
+}
+
+test "a fork is based on its upstream remote" {
+    assert hotfoot.repo.pick_base("refs/remotes/origin/HEAD refs/remotes/origin/main\nrefs/remotes/upstream/main \n") == "upstream/main"
+    assert hotfoot.repo.pick_base("refs/remotes/origin/HEAD refs/remotes/origin/dev\nrefs/remotes/origin/main \n") == "origin/dev"
+    assert hotfoot.repo.pick_base("") == ""
+}
+
+test "conflicts are the paths after the tree" {
+    assert hotfoot.repo.parse_conflicts("137328ab\n").len() == 0
+    let c = hotfoot.repo.parse_conflicts("137328ab\nsrc/a.ts\nb c.ts\n")
+    assert c.len() == 2 && c[1] == "b c.ts"
+}
+
+test "refresh invalidates cached conflicts when a custom merge driver changes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let root = t.path()
+        let _ = hotfoot.history_tests.git(root, ["init", "-q", "-b", "main"])
+        hotfoot.history_tests.settle(root)
+        std.sys.write_text("$root/.gitattributes", "a.txt merge=review\n")?
+        hotfoot.history_tests.commit(root, "a.txt", "base\n", "base")?
+        let _ = hotfoot.history_tests.git(root, ["switch", "-q", "-c", "feat"])
+        hotfoot.history_tests.commit(root, "a.txt", "feature\n", "feature")?
+        let _ = hotfoot.history_tests.git(root, ["switch", "-q", "main"])
+        hotfoot.history_tests.commit(root, "a.txt", "main\n", "main change")?
+        let _ = hotfoot.history_tests.git(root, ["update-ref", "refs/remotes/origin/main", "HEAD"])
+        let _ = hotfoot.history_tests.git(root, ["switch", "-q", "feat"])
+        let _ = hotfoot.history_tests.git(root, ["config", "merge.review.driver", "false"])
+        let a = hotfoot.app.App.new(root)
+        a.refresh()
+        let .Run { task: t1, argv: a1 } = a.wants(.MergeTree) else { assert false; return }
+        let o1 = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, a1))?
+        let _ = a.finished(t1, true, o1.stdout, o1.stderr)
+        assert a.repo.conflicts.len() == 1
+        let _ = hotfoot.history_tests.git(root, ["config", "merge.review.driver", "true"])
+        a.refresh()
+        let .Run { task: t2, argv: a2 } = a.wants(.MergeTree) else { assert false; return }
+        let o2 = std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, a2))?
+        let _ = a.finished(t2, true, o2.stdout, o2.stderr)
+        assert a.repo.conflicts.len() == 0
+    }
+}

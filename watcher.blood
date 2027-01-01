@@ -1,0 +1,98 @@
+/// Watches repositories with the OS filesystem watcher, so that commits, branch changes and edits made
+/// elsewhere show up without waiting for the timer.
+namespace hotfoot.watcher
+
+/// How often the event loop drains queued filesystem events when a native watcher is open.
+pub const TICK_NS: u64 = 100_000_000
+/// The least time between two looks that were set off by events.
+pub const GAP_NS: u64 = 300_000_000
+/// How often to look at a repository whose files aren't watched, and at one whose files are.
+const POLL_NS: u64 = 2_000_000_000
+const WATCHED_POLL_NS: u64 = 10_000_000_000
+
+pub linear struct Watcher {
+    /// For git's own directories.
+    priv inner: Vec<watch.Watch>
+    /// For the files of a worktree. Only FSEvents covers a large tree at no cost, so this is empty
+    /// on other systems.
+    priv trees: Vec<watch.Watch>
+    priv roots: Set<str>
+    priv events: Vec<watch.Event>
+    priv overflows: Vec<watch.Overflow>
+}
+
+pub fn open() -> Watcher needs { std.sys.Fs } {
+    let inner: Vec<watch.Watch> = Vec.new_linear()
+    let trees: Vec<watch.Watch> = Vec.new_linear()
+    let cfg = watch.Config { ignore: ["objects", "logs", "*.lock"], coalesce_ms: 0, gitignore: false }
+    if (try watch.Watch.open(move cfg)) is .Ok(w) { inner.push_linear(w) }
+    if std.os.target() is .MacOs {
+        let files = watch.Config { ignore: [".git", "node_modules"], coalesce_ms: 50, gitignore: true }
+        if (try watch.Watch.open(move files)) is .Ok(w) { trees.push_linear(w) }
+    }
+    Watcher { inner, trees, roots: Set.new(), events: [], overflows: [] }
+}
+
+pub fn Watcher.active(w: Watcher) -> bool { w.inner.len() > 0 || w.trees.len() > 0 }
+
+/// How long a repository can go without being looked at when no event asks for it.
+pub fn Watcher.patience(w: Watcher) -> u64 { if w.inner.len() > 0 && w.trees.len() > 0 { WATCHED_POLL_NS } else { POLL_NS } }
+
+/// Starts watching a repository's git directory, its shared refs and its files.
+pub fn Watcher.watch_repo(mut w: Watcher, s: hotfoot.repo.Snapshot) needs { std.sys.Fs } {
+    if w.inner.len() > 0 {
+        attach_once(mut w.inner[0], mut w.roots, s.git_dir)
+        if s.common_dir.len() > 0 && s.common_dir != s.git_dir { attach_once(mut w.inner[0], mut w.roots, "${s.common_dir}/refs") }
+    }
+    if w.trees.len() > 0 { attach_once(mut w.trees[0], mut w.roots, s.root) }
+}
+
+priv fn attach_once(mut w: watch.Watch, mut roots: Set<str>, path: str) needs { std.sys.Fs } {
+    if path.len() == 0 || roots.contains(path) { return }
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    if w.attach(path) is .Some(_) { let _ = roots.insert(path.clone()) }
+}
+
+/// Drains relevant changes, waiting up to `wait_ms` milliseconds for git's own. Returns changed paths, or `["*"]` on overflow.
+pub fn Watcher.drain(mut w: Watcher, wait_ms: u64 = 0) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    w.events.clear()
+    w.overflows.clear()
+    let out: Vec<str> = []
+    let lost: u64 = 0
+    if w.inner.len() > 0 {
+        let _ = (try w.inner[0].next_batch(mut w.events, wait_ms)).ok()
+        lost += w.inner[0].take_overflow(mut w.overflows)
+        for ev in w.events { if relevant(ev.path) { out.push(ev.path.clone()) } }
+    }
+    if w.trees.len() > 0 {
+        w.events.clear()
+        let _ = (try w.trees[0].next_batch(mut w.events, 0)).ok()
+        lost += w.trees[0].take_overflow(mut w.overflows)
+        for ev in w.events { out.push(ev.path.clone()) }
+    }
+    if lost > 0 { ["*"] } else { out }
+}
+
+/// Whether any of `changed` is in the repository of `s`, or is the mark of an overflow.
+pub fn matches_repo(changed: Vec<str>, s: hotfoot.repo.Snapshot) -> bool {
+    for p in changed {
+        if p == "*" { return true }
+        for dir in [s.git_dir.clone(), s.common_dir.clone(), s.root.clone()] {
+            if dir.len() > 0 && (p == dir || p.starts_with("$dir/")) { return true }
+        }
+    }
+    false
+}
+
+/// Ignores hotfoot's own temporary files and git lockfiles so internal writes don't self-trigger polls.
+pub fn relevant(path: str) -> bool {
+    let base = if (try path.rfind("/")) is .Ok(i) { path[i + 1..].clone() } else { path.clone() }
+    if base.starts_with("hotfoot-") || base == "hotfoot.patch" || base.ends_with(".lock") { return false }
+    true
+}
+
+pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+    let Watcher { inner, trees, .. } = w
+    inner.drain_with { move raw => watch.Watch.close(move raw) }
+    trees.drain_with { move raw => watch.Watch.close(move raw) }
+}

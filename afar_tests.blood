@@ -1,0 +1,222 @@
+/// Commits that are on remote branches other than the upstream, and pushing over such branches.
+namespace hotfoot.afar_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.press(mut a, keys)? }
+
+priv fn question(a: hotfoot.app.App) -> str { hotfoot.history_tests.question(a) }
+
+/// The headings and commits down to those of main.
+priv fn listed(a: hotfoot.app.App) -> str {
+    let out: Vec<str> = []
+    for l in a.lines {
+        if l is .Heading(text) { if text == "origin/main" { break }; out.push("[$text]") }
+        if l is .Item(e) && a.entries[e] is .Commit(i) { out.push(a.repo.commits[i].subject.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// `feat` with the commits one, two and three, which `t` has pushed to branches a, b and c.
+priv fn start(root: str, branches: Vec<(str, str)>) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let _ = git("$root/work", ["commit", "--quiet", "--amend", "-m", "one"])
+    for n in ["two", "three"] { hotfoot.history_tests.commit("$root/work", "$n.txt", "$n\n", n)? }
+    a.refresh()
+    for (subject, branch) in branches {
+        hotfoot.history_tests.select(mut a, subject)
+        press(mut a, "tuorigin/$branch\ny")?
+        assert !a.failed
+    }
+    let _ = a.tick(a.read_at + 5_000_000_000)
+    a
+}
+
+test "commits pushed to branches of their own are listed under those, and count as pushed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path(), [("one", "a"), ("two", "b")])?
+        assert listed(a) == "three [origin/b] two [origin/a] one"
+        assert !a.repo.commits[0].pushed() && a.repo.commits[1].pushed() && a.repo.commits[2].pushed()
+        let g = terminal.new_grid(60, 20)
+        hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+        let top = ""
+        for x in 0..60u64 { top.push(terminal.cell_text(g, x, 0)) }
+        assert top.contains("not pushed")
+        hotfoot.history_tests.select(mut a, "two")
+        press(mut a, "f")?
+        assert question(a).contains("pushed")
+        press(mut a, "n")?
+
+        hotfoot.history_tests.select(mut a, "three")
+        press(mut a, "tuorigin/c\ny")?
+        assert listed(a) == "[origin/c] three [origin/b] two [origin/a] one"
+        assert a.nudge() == "s make a stack of these branches"
+    }
+}
+
+test "s makes a stack of remote branches, with local ones that follow them made first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), [("one", "a"), ("two", "b"), ("three", "c")])?
+        press(mut a, "s")?
+        let .Menu { choices, .. } = a.mode else { assert false; return }
+        let labels: Vec<str> = []
+        for c in choices { labels.push(c.label.clone()) }
+        assert labels == ["\u{2713} origin/a", "\u{2713} origin/b", "\u{2713} origin/c", "start a stack of these, and go on in c"]
+        let effect = a.key(.Changes, 'i', 0)
+        for (branch, subject) in [("a", "one"), ("b", "two"), ("c", "three")] {
+            let .Run { task, argv } = effect else { assert false; return }
+            assert argv == ["git", "branch", "--track", "$branch", "origin/$branch"]
+            let _ = git(work, argv[1..].to_vec())
+            assert git(work, ["log", "-1", "--format=%s", "$branch"]) == subject
+            effect = a.finished(task, true, "", "")
+        }
+        assert effect is .Run { argv, .. } && argv == ["gh", "stack", "init", "a", "b", "c"]
+    }
+}
+
+test "without the last remote branch this one stays on top, and what has a local branch is not made again" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path(), [("one", "a"), ("two", "b"), ("three", "c")])?
+        let _ = git(a.repo.root, ["branch", "a", "origin/a"])
+        a.refresh()
+        assert listed(a) == "[origin/c] three [origin/b] two [On a] one"
+        press(mut a, "s3")?
+        let first = a.key(.Changes, 'i', 0)
+        assert first is .Run { argv, .. } && argv == ["git", "branch", "--track", "b", "origin/b"]
+        let .Run { argv, .. } = a.finished(.Stack, true, "", "") else { assert false; return }
+        assert argv == ["gh", "stack", "init", "a", "b", "feat"]
+    }
+}
+
+test "t replaces older versions on a remote branch by force, and says so first" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = start(t.path(), [("three", "c")])?
+        press(mut a, "tuorigin/c\n")?
+        assert a.mode is .Browse && a.message == "origin/c is there already"
+        hotfoot.history_tests.select(mut a, "two")
+        press(mut a, "r!\n")?
+        if a.mode is .Confirm { .. } { press(mut a, "y")? }
+        assert !a.failed
+        hotfoot.history_tests.select(mut a, "three")
+        press(mut a, "tuorigin/c\n")?
+        assert question(a).starts_with("Force push everything up to ") && question(a).ends_with("It only has other versions of these commits.")
+        press(mut a, "y")?
+        assert !a.failed && git(work, ["rev-parse", "origin/c"]) == git(work, ["rev-parse", "HEAD"])
+        hotfoot.history_tests.select(mut a, "one")
+        press(mut a, "tuorigin/c\n")?
+        assert question(a).starts_with("OVERWRITE origin/c with everything up to ") && question(a).contains("2 commits would be gone from it, the last of them \"three\"")
+        press(mut a, "n")?
+    }
+}
+
+test "t names what someone else would lose, and a push in between is not overwritten" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let root = t.path().clone()
+        let a = start(root, [("three", "c")])?
+        hotfoot.history_tests.elsewhere(root, "c", "theirs.txt", "x\n")?
+        let _ = git(a.repo.root, ["fetch", "--quiet"])
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "three")
+        press(mut a, "tuorigin/c\n")?
+        assert question(a).ends_with("\"from elsewhere\" would be gone from it.")
+        hotfoot.history_tests.elsewhere(root, "c", "more.txt", "x\n")?
+        press(mut a, "y")?
+        assert a.failed && a.nudge() == "R fetch, then push again"
+        assert git("$root/remote", ["log", "--format=%s", "-3", "c"]) == "from elsewhere\nfrom elsewhere\nthree"
+    }
+}
+
+test "the whole branch can go over main only with a warning" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path(), [])?
+        hotfoot.history_tests.elsewhere(t.path(), "main", "theirs.txt", "x\n")?
+        let _ = git(a.repo.root, ["fetch", "--quiet"])
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "three")
+        press(mut a, "tborigin/main\n")?
+        assert question(a) == "OVERWRITE origin/main with feat? \"from elsewhere\" would be gone from it. That is the main branch."
+    }
+}
+
+test "a force push that was asked about doesn't go ahead once the branch has moved" {
+    provide { std.sys.Host } {
+        for key in ["tborigin/c\n", "P"] {
+            let t = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let a = start(t.path(), [])?
+            let work = a.repo.root.clone()
+            let _ = git(work, ["push", "--quiet", "--set-upstream", "origin", "HEAD:refs/heads/c"])
+            if key == "P" { let _ = git(work, ["push", "--quiet", "--set-upstream", "origin", "HEAD:refs/heads/feat"]) }
+            let branch = if key == "P" { "feat" } else { "c" }
+            hotfoot.history_tests.elsewhere(t.path(), branch, "theirs.txt", "x\n")?
+            let _ = git(work, ["fetch", "--quiet"])
+            let _ = git(work, ["commit", "--quiet", "--amend", "-m", "three!"])
+            a.refresh()
+            hotfoot.history_tests.select(mut a, "three!")
+            press(mut a, key)?
+            assert question(a).starts_with("OVERWRITE origin/$branch")
+            let _ = git(work, ["reset", "--quiet", "--hard", "HEAD~1"])
+            press(mut a, "y")?
+            assert a.failed && a.message == "This branch has moved since the question, so nothing was pushed"
+            assert git("${t.path()}/remote", ["log", "-1", "--format=%s", branch.clone()]) == "from elsewhere"
+        }
+    }
+}
+
+test "a commit stays pushed when its remote branch goes on, and below a merge" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path(), [("two", "b")])?
+        let work = a.repo.root.clone()
+        hotfoot.history_tests.elsewhere(t.path(), "b", "theirs.txt", "x\n")?
+        let _ = git(work, ["fetch", "--quiet"])
+        a.refresh()
+        assert a.repo.on_remote.len() == 0
+        assert !a.repo.commits[0].pushed() && a.repo.commits[1].pushed() && a.repo.commits[2].pushed()
+
+        let _ = git(work, ["switch", "--quiet", "--no-track", "-c", "side", "origin/main"])
+        hotfoot.history_tests.commit(work, "side.txt", "side\n", "side")?
+        let _ = git(work, ["switch", "--quiet", "feat"])
+        let _ = git(work, ["merge", "--quiet", "--no-ff", "-m", "merge side", "side"])
+        let _ = git(work, ["push", "--quiet", "origin", "HEAD:refs/heads/all", "side:refs/heads/side"])
+        a.refresh()
+        assert a.repo.on_remote.len() == 1 && a.repo.on_remote[0].name == "origin/all"
+        let own: u64 = 0
+        for c in a.repo.commits { if c.ahead { own += 1; assert c.pushed() } }
+        assert own == 5 && a.layers() == [("origin/all", true)]
+    }
+}
+
+test "the name of the upstream stays where it is while commits go to another branch" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        press(mut a, "P\n")?
+        for n in ["two", "three"] { hotfoot.history_tests.commit(a.repo.root, "$n.txt", "$n\n", n)? }
+        a.refresh()
+        let _ = a.tick(a.read_at + 5_000_000_000)
+        hotfoot.history_tests.select(mut a, "two")
+        press(mut a, "tuorigin/middle\ny")?
+        assert a.motion.cooled.hashes == [a.repo.commits[1].hash.clone()]
+        for later in [0u64, 170_000_001, 5_000_000_000] {
+            let _ = a.tick(a.read_at + later)
+            assert listed(a) == "three [origin/middle] two [origin/feat] feat one"
+        }
+    }
+}

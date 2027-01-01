@@ -1,0 +1,158 @@
+/// Pushing to a fork, with directories for GitHub's repositories and its answers written out.
+namespace hotfoot.fork_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+const DENIED: str = "ERROR: Permission to them/thing.git denied to me.\nfatal: Could not read from remote repository."
+
+/// `origin` is `them/thing`, which refuses pushes, and `me/thing` is a fork that may not be a remote.
+priv fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = hotfoot.history_tests.start(root)?
+    for owner in ["them", "me"] {
+        std.sys.Fs.make_dir_all("$root/$owner")?
+        let _ = git(root, ["clone", "--quiet", "--bare", "remote", "$owner/thing.git"])
+    }
+    let _ = git("$root/work", ["remote", "set-url", "origin", "$root/them/thing.git"])
+    let a = hotfoot.app.App.new("$root/work")
+    a.refresh()
+    a
+}
+
+/// Pushes, is refused, and gives the account's name.
+priv fn refuse(mut a: hotfoot.app.App) -> str needs { std.sys.Host } {
+    let _ = a.key(.Changes, 'P', 0)
+    let .Run { argv, .. } = a.key(.Changes, terminal.KEY_ENTER, 0) else { return "nothing to push" }
+    assert argv[0] == "git" && argv[1] == "push"
+    let .Run { argv: asked, .. } = a.finished(.Push, false, "", DENIED) else { return "no offer" }
+    assert asked == ["gh", "api", "user", "--jq", ".login"]
+    let _ = a.finished(.WhoAmI, true, "Me\n", "")
+    keys(a)
+}
+
+priv fn keys(a: hotfoot.app.App) -> str {
+    let .Menu { choices, .. } = a.mode else { return "" }
+    let out = ""
+    for c in choices { out.push(std.text.from_scalar(c.key.to_u32())) }
+    out
+}
+
+/// Runs an effect to its end, with `fork` for what gh does.
+priv fn run(mut a: hotfoot.app.App, move first: hotfoot.app.Effect, fork: Vec<Vec<str>>) -> Vec<str> needs { std.sys.Host } {
+    let asked: Vec<str> = []
+    let effect = first
+    while effect is .Run { task, argv } {
+        if argv[0] == "gh" {
+            asked.push(std.text.join(argv, " "))
+            if task == .Fork { for words in fork { let _ = git(a.repo.root, words) } }
+            effect = a.finished(task, task == .Fork, "", "no pull requests found")
+            continue
+        }
+        let out = try { std.sys.Process.run_status(hotfoot.repo.program(a.repo.root, argv))? } catch { std.sys.IoError { .. } => return asked }
+        effect = a.finished(task, out.status is .Code { code } && code == 0, out.stdout, out.stderr)
+    }
+    asked
+}
+
+test "a refused push offers a fork, which becomes origin, and the branch goes there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let root = t.path().clone()
+        let a = start(root)?
+        assert refuse(mut a) == "oft"
+        assert a.mode is .Menu { title, .. } && title.contains("a fork of them/thing")
+        let _ = a.key(.Changes, 'o', 0)
+        assert a.mode is .Confirm { .. }
+        let first = a.key(.Changes, 'y', 0)
+        let asked = run(mut a, move first, [["remote", "rename", "origin", "upstream"], ["remote", "add", "origin", "$root/me/thing.git"]])
+        assert asked[0] == "gh repo fork --remote"
+        assert git("$root/me/thing.git", ["log", "-1", "--format=%s", "feat"]) == "feat one"
+        assert git("$root/them/thing.git", ["branch"]) == "* main"
+        assert !a.failed && a.repo.upstream == "origin/feat" && a.repo.trunk == "upstream/main"
+    }
+}
+
+test "a fork can be added without a change to the other remotes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let root = t.path().clone()
+        let a = start(root)?
+        let _ = refuse(mut a)
+        let first = a.key(.Changes, 'f', 0)
+        let asked = run(mut a, move first, [["remote", "add", "Me", "$root/me/thing.git"]])
+        assert asked[0] == "gh repo fork --remote --remote-name Me"
+        assert a.repo.upstream == "Me/feat" && a.repo.trunk == "origin/main"
+    }
+}
+
+test "a fork that is a remote already is used as it is, or takes the name origin" {
+    provide { std.sys.Host } {
+        for (key, upstream, trunk) in [("f", "mine/feat", "origin/main"), ("o", "origin/feat", "upstream/main")] {
+            let t = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let root = t.path().clone()
+            let a = start(root)?
+            let _ = git("$root/work", ["remote", "add", "mine", "$root/me/thing.git"])
+            assert refuse(mut a) == "oft"
+            let first = a.key(.Changes, key.byte(0).to_u32(), 0)
+            if a.mode is .Confirm { .. } { first = a.key(.Changes, 'y', 0) }
+            let asked = run(mut a, move first, [])
+            for command in asked { assert !command.contains("repo fork") }
+            assert a.repo.upstream == upstream && a.repo.trunk == trunk
+            assert git("$root/me/thing.git", ["log", "-1", "--format=%s", "feat"]) == "feat one"
+        }
+    }
+}
+
+test "origin is not renamed when there is an upstream, and other failures offer no fork" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let root = t.path().clone()
+        let a = start(root)?
+        let _ = git("$root/work", ["remote", "add", "upstream", "$root/remote"])
+        assert refuse(mut a) == "ft"
+        a.mode = .Browse
+        a.running = ["git", "push", "origin", "HEAD:refs/heads/feat"]
+        for said in ["! [rejected] feat -> feat (non-fast-forward)", "remote: error: GH006: Protected branch update failed", "ERROR: Repository not found."] {
+            assert a.finished(.Push, false, "", said) is .None
+            assert a.failed && a.mode is .Browse
+        }
+        a.running = ["git", "push", "origin", "0123456:refs/heads/feat"]
+        assert a.finished(.Push, false, "", DENIED) is .None
+    }
+}
+
+test "a repository is named by its owner and its own name" {
+    assert hotfoot.app.repo_of("git@github.com:nuxt/nuxt.git") == "nuxt/nuxt"
+    assert hotfoot.app.repo_of("https://github.com/nuxt/nuxt/") == "nuxt/nuxt"
+    assert hotfoot.app.repo_of("nonsense") == ""
+}
+
+test "t, and the command of Rex, push to the fork that is origin already" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let root = t.path().clone()
+        let a = start(root)?
+        let _ = git("$root/work", ["remote", "rename", "origin", "upstream"])
+        let _ = git("$root/work", ["remote", "add", "origin", "$root/me/thing.git"])
+        a.refresh()
+        assert a.command(.Changes, 'F') is .Run { task, .. } && task == .WhoAmI
+        a.busy = .None
+        hotfoot.history_tests.select(mut a, "feat one")
+        let _ = a.key(.Changes, 't', 0)
+        assert a.key(.Changes, 'f', 0) is .Run { task, .. } && task == .WhoAmI
+        a.busy = .None
+        a.cursor = 999
+        let _ = a.key(.Changes, 't', 0)
+        for c in b"my fork" { let _ = a.key(.Changes, c.to_u32(), 0) }
+        assert a.key(.Changes, terminal.KEY_ENTER, 0) is .Run { task, .. } && task == .WhoAmI
+        let _ = a.finished(.WhoAmI, true, "Me\n", "")
+        assert keys(a) == "ft"
+        let first = a.key(.Changes, 'f', 0)
+        let _ = run(mut a, move first, [])
+        assert a.repo.upstream == "origin/feat"
+    }
+}

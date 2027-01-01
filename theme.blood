@@ -1,0 +1,174 @@
+/// Colour palettes: dark (Noir Sunset), light, and 16-colour ANSI fallback.
+namespace hotfoot.theme
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Dark, Light, Ansi }
+
+pub struct Palette {
+    pub kind: Kind
+    pub bg: terminal.Color
+    pub raised: terminal.Color
+    pub selected: terminal.Color
+    pub resting: terminal.Color
+    pub border: terminal.Color
+    pub fg: terminal.Color
+    pub bright: terminal.Color
+    pub muted: terminal.Color
+    pub dim: terminal.Color
+    pub faint: terminal.Color
+    pub pink: terminal.Color
+    pub cyan: terminal.Color
+    pub yellow: terminal.Color
+    pub orange: terminal.Color
+    pub green: terminal.Color
+    pub red: terminal.Color
+    pub added: terminal.Color
+    pub added_word: terminal.Color
+    pub removed: terminal.Color
+    pub removed_word: terminal.Color
+    pub type_ink: terminal.Color
+    pub prop_ink: terminal.Color
+    pub param_ink: terminal.Color
+    pub op_ink: terminal.Color
+    priv bg_rgb: u32
+}
+
+priv fn hex(rgb: u32) -> terminal.Color {
+    terminal.rgb(((rgb >> 16) & 0xFF).to_u8(), ((rgb >> 8) & 0xFF).to_u8(), (rgb & 0xFF).to_u8())
+}
+
+priv fn ansi(idx: u8) -> terminal.Color { terminal.Color.Ansi { idx } }
+
+pub fn parse(value: str) -> Option<Kind> {
+    match std.text.lower(value.trim()) {
+        "dark" => .Some(.Dark),
+        "light" => .Some(.Light),
+        "ansi" => .Some(.Ansi),
+        _ => .None,
+    }
+}
+
+/// Picks a palette from `hotfoot.theme` and the terminal's colour capability.
+pub fn resolve(configured: str, depth: std.sys.ColorDepth) -> Kind {
+    if depth != .Truecolor { return .Ansi }
+    parse(configured) ?? .Dark
+}
+
+pub fn palette(kind: Kind) -> Palette {
+    match kind {
+        .Dark => Palette {
+            kind: .Dark,
+            bg: hex(0x0c0a11), raised: hex(0x181421), selected: hex(0x312450), resting: hex(0x231b38), border: hex(0x2a2238),
+            fg: hex(0xcec7e2), bright: hex(0xf1edfc), muted: hex(0x9189ae), dim: hex(0x736b8e), faint: hex(0x4a4462),
+            pink: hex(0xf45b9c), cyan: hex(0x4fd6e8), yellow: hex(0xefc36b), orange: hex(0xf58b64), green: hex(0x6fd6a0), red: hex(0xff5c7a),
+            added: hex(0x10231f), added_word: hex(0x1d4a3b), removed: hex(0x2a111d), removed_word: hex(0x5c1d35),
+            type_ink: hex(0xa88bff), prop_ink: hex(0x9fe6f0), param_ink: hex(0xc4b1ff), op_ink: hex(0x857da6),
+            bg_rgb: 0x0c0a11,
+        },
+        .Light => Palette {
+            kind: .Light,
+            bg: hex(0xf8f7fc), raised: hex(0xeeebf6), selected: hex(0xdcd3f2), resting: hex(0xe7e1f4), border: hex(0xd1c9e3),
+            fg: hex(0x282238), bright: hex(0x120e1c), muted: hex(0x5e5576), dim: hex(0x766d8e), faint: hex(0x9c94b2),
+            pink: hex(0xc42b6e), cyan: hex(0x0c7c94), yellow: hex(0x9e6700), orange: hex(0xc24d1d), green: hex(0x18794e), red: hex(0xc92a49),
+            added: hex(0xe3f5eb), added_word: hex(0xb8e6cd), removed: hex(0xfde8ee), removed_word: hex(0xf6bccd),
+            type_ink: hex(0x6842c2), prop_ink: hex(0x0d7488), param_ink: hex(0x593bb3), op_ink: hex(0x6e6587),
+            bg_rgb: 0xf8f7fc,
+        },
+        .Ansi => Palette {
+            kind: .Ansi,
+            bg: .Default, raised: ansi(0), selected: ansi(4), resting: ansi(8), border: ansi(8),
+            fg: .Default, bright: ansi(15), muted: ansi(7), dim: ansi(8), faint: ansi(8),
+            pink: ansi(5), cyan: ansi(6), yellow: ansi(3), orange: ansi(3), green: ansi(2), red: ansi(1),
+            added: .Default, added_word: ansi(2), removed: .Default, removed_word: ansi(1),
+            type_ink: ansi(5), prop_ink: ansi(6), param_ink: ansi(4), op_ink: ansi(8),
+            bg_rgb: 0x000000,
+        },
+    }
+}
+
+/// What was searched for.
+pub fn Palette.found(p: Palette) -> terminal.Style { bold(if p.kind == .Ansi { ansi(0) } else { p.bg }, p.yellow) }
+
+/// The colour of a commit that goes from bright over orange to muted, `part` thousandths of the way.
+pub fn Palette.cooling(p: Palette, part: u64) -> terminal.Color {
+    if p.kind == .Ansi { return if part < 300 { p.bright } else if part < 700 { p.orange } else { p.muted } }
+    let (a, b, c) = if p.kind == .Light { (0x120e1cu32, 0xc24d1du32, 0x5e5576u32) } else { (0xf1edfcu32, 0xf58b64u32, 0x9189aeu32) }
+    if part < 300 { mix(a, b, part * 1000 / 300) } else { mix(b, c, (std.num.min<u64>(part, 1000) - 300) * 1000 / 700) }
+}
+
+/// A commit that isn't signed, and on the remote branch already or not.
+pub fn Palette.unsigned(p: Palette, pushed: bool) -> terminal.Color {
+    if !pushed || p.kind == .Ansi { return p.yellow }
+    let y = if p.kind == .Light { 0x9e6700u32 } else { 0xefc36bu32 }
+    mix(y, p.bg_rgb, 330)
+}
+
+/// The colour of code that hasn't changed. What is dim already stays as it is, to be readable.
+pub fn Palette.quiet(p: Palette, t: syntax.Tone) -> terminal.Color {
+    let full = p.tone(t)
+    if p.kind == .Ansi || t is .Comment | .Operator | .Punctuation { return full }
+    match full {
+        .Rgb { r, g, b } => mix((r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), p.bg_rgb, 330),
+        _ => full,
+    }
+}
+
+/// A background with a little of `color` in it.
+pub fn Palette.tint(p: Palette, color: terminal.Color) -> terminal.Color {
+    match color {
+        .Rgb { r, g, b } => mix((r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), p.bg_rgb, 880),
+        _ => p.bg,
+    }
+}
+
+/// The background `under` with `color` shining on it, `part` thousandths of the way to being gone.
+pub fn Palette.glow(p: Palette, color: terminal.Color, under: terminal.Color, part: u64) -> terminal.Color {
+    if color is .Rgb { r, g, b } && under is .Rgb { r: to_r, g: to_g, b: to_b } {
+        let to = (to_r.to_u32() << 16) | (to_g.to_u32() << 8) | to_b.to_u32()
+        return mix((r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), to, 660 + std.num.min<u64>(part, 1000) * 340 / 1000)
+    }
+    if part < 500 { p.resting } else { under }
+}
+
+/// `color` on its way out, `part` thousandths of the way.
+pub fn Palette.leaving(p: Palette, color: terminal.Color, part: u64) -> terminal.Color {
+    match color {
+        .Rgb { r, g, b } => mix((r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32(), p.bg_rgb, std.num.min<u64>(part, 1000) * 720 / 1000),
+        _ => p.faint,
+    }
+}
+
+priv fn mix(from: u32, to: u32, part: u64) -> terminal.Color {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let a = ((from >> shift) & 0xFF).to_u64()
+        let b = ((to >> shift) & 0xFF).to_u64()
+        out = (out << 8) | ((a * (1000 - part) + b * part) / 1000).to_u32()
+    }
+    hex(out)
+}
+
+pub fn Palette.tone(p: Palette, t: syntax.Tone) -> terminal.Color {
+    match t {
+        .Keyword => p.pink,
+        .StringLit => p.yellow,
+        .Comment => p.dim,
+        .Number | .Constant => p.orange,
+        .Type => p.type_ink,
+        .Function => p.cyan,
+        .Property => p.prop_ink,
+        .Parameter => p.param_ink,
+        .Operator | .Punctuation => p.op_ink,
+        .Addition => p.green,
+        .Deletion => p.red,
+        .Plain | .Space | .Variable | .Info => p.fg,
+    }
+}
+
+pub fn style(fg: terminal.Color, bg: terminal.Color) -> terminal.Style {
+    terminal.Style { fg, bg, attr: terminal.ATTR_NONE }
+}
+
+pub fn bold(fg: terminal.Color, bg: terminal.Color) -> terminal.Style {
+    terminal.Style { fg, bg, attr: terminal.ATTR_BOLD }
+}

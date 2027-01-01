@@ -1,0 +1,33 @@
+namespace hotfoot.protocol_tests
+
+test "a frame is taken once its whole payload has arrived" {
+    let buf: Vec<u8> = b"\x01\x00\x00\x00\x02jk\x02\x00"
+    assert hotfoot.protocol.next_frame(buf, 0) is .Frame(f) && f.kind == 1 && f.from == 5 && f.to == 7
+    assert hotfoot.protocol.next_frame(buf, 7) is .Partial
+    assert hotfoot.protocol.next_frame(buf[0..6], 0) is .Partial
+}
+
+test "an absurd frame length ends the stream" {
+    assert hotfoot.protocol.next_frame(b"\x01\xff\xff\xff\xff", 0) is .Broken
+}
+
+test "the stream starts with a version byte and the token's 16 bytes" {
+    let hello = hotfoot.protocol.stream_hello("Y9qYSYUcki1hi98OugML9g")?
+    assert hello.len() == 17
+    assert hello[0] == 1 && hello[1] == 0x63 && hello[2] == 0xda
+    assert (try hotfoot.protocol.stream_hello("Y9qY")) is .Err(_)
+}
+
+test "options can be missing or Lua's empty table" {
+    let none = hotfoot.protocol.parse(b"{\"type\":\"block.create\",\"id\":1}")?
+    assert hotfoot.protocol.options_of(none).cwd == ""
+    let list = hotfoot.protocol.parse(b"{\"type\":\"block.create\",\"id\":1,\"options\":[]}")?
+    assert hotfoot.protocol.options_of(list).cwd == ""
+    let some = hotfoot.protocol.parse(b"{\"type\":\"block.create\",\"options\":{\"cwd\":\"/x\"},\"new_field\":[1]}")?
+    assert hotfoot.protocol.options_of(some).cwd == "/x"
+}
+
+test "the plugin never claims a newer revision than it or the server has" {
+    assert hotfoot.protocol.welcome(71).contains("\"api_revision\":69")
+    assert hotfoot.protocol.welcome(60).contains("\"api_revision\":60")
+}

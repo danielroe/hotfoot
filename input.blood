@@ -1,0 +1,95 @@
+/// A one-line text field.
+namespace hotfoot.input
+
+/// Keys that type nothing, such as F1, have codes in Unicode's private use area.
+const PRIVATE_FROM: u32 = 0xE000
+const PRIVATE_TO: u32 = 0xF8FF
+
+pub struct Input {
+    pub text: str = ""
+    /// The caret, a byte offset at a character boundary.
+    pub at: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Editing, Submit, Cancel }
+
+pub fn Input.of(text: str) -> Input { Input { text: text.clone(), at: text.len() } }
+
+priv fn before(s: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && !hotfoot.diff.boundary(s, i) { i -= 1 }
+    i
+}
+
+priv fn after(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let i = at + 1
+    while i < s.len() && !hotfoot.diff.boundary(s, i) { i += 1 }
+    i
+}
+
+priv fn word_start(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) == ' ' { i -= 1 }
+    while i > 0 && s.byte(i - 1) != ' ' { i -= 1 }
+    i
+}
+
+priv fn word_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    while i < s.len() && s.byte(i) != ' ' { i += 1 }
+    i
+}
+
+priv fn cut(mut f: Input, from: u64, to: u64) {
+    f.text = "${f.text[0..from]}${f.text[to..]}"
+    f.at = from
+}
+
+/// Adds text at the caret. A line can't hold line breaks, so pasted ones become spaces.
+pub fn Input.insert(mut f: Input, text: str) {
+    let line = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    f.text = "${f.text[0..f.at]}$line${f.text[f.at..]}"
+    f.at += line.len()
+}
+
+pub fn Input.key(mut f: Input, code: u32, mods: u8) -> Outcome {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    if code == terminal.KEY_ENTER { return .Submit }
+    if code == terminal.KEY_ESCAPE || (ctrl && code == 'c') { return .Cancel }
+    if code == terminal.KEY_BACKSPACE {
+        let from = if ctrl || alt { word_start(f.text, f.at) } else { before(f.text, f.at) }
+        let to = f.at
+        cut(mut f, from, to)
+    } else if code == terminal.KEY_DELETE {
+        let from = f.at
+        let to = after(f.text, f.at)
+        cut(mut f, from, to)
+    } else if code == terminal.KEY_LEFT || (ctrl && code == 'b') {
+        f.at = if alt || (ctrl && code != 'b') { word_start(f.text, f.at) } else { before(f.text, f.at) }
+    } else if code == terminal.KEY_RIGHT || (ctrl && code == 'f') {
+        f.at = if alt || (ctrl && code != 'f') { word_end(f.text, f.at) } else { after(f.text, f.at) }
+    } else if code == terminal.KEY_HOME || (ctrl && code == 'a') {
+        f.at = 0
+    } else if code == terminal.KEY_END || (ctrl && code == 'e') {
+        f.at = f.text.len()
+    } else if ctrl && code == 'w' {
+        let from = word_start(f.text, f.at)
+        let to = f.at
+        cut(mut f, from, to)
+    } else if ctrl && code == 'u' {
+        let to = f.at
+        cut(mut f, 0, to)
+    } else if ctrl && code == 'k' {
+        let from = f.at
+        let to = f.text.len()
+        cut(mut f, from, to)
+    } else if !ctrl && !alt && code >= ' ' && code != 0x7F && !(code >= 0x80 && code <= 0x9F) && !(code >= PRIVATE_FROM && code <= PRIVATE_TO) {
+        f.insert(std.text.from_scalar(code))
+    }
+    .Editing
+}

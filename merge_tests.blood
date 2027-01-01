@@ -1,0 +1,254 @@
+/// Merging a pull request, with GitHub's answers written out, and checks after a push.
+namespace hotfoot.merge_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+/// What GitHub says about the pull request whose last commit is `head`, with these checks.
+priv fn pull(head: str, checks: Vec<(str, str)>, more: str) -> str {
+    let list: Vec<str> = []
+    for (name, state) in checks {
+        let status = if state.len() == 0 { "IN_PROGRESS" } else { "COMPLETED" }
+        list.push("{\"name\":\"$name\",\"status\":\"$status\",\"conclusion\":\"$state\"}")
+    }
+    "{\"number\":7,\"title\":\"t\",\"state\":\"OPEN\",\"headRefName\":\"feat\",\"baseRefName\":\"main\",\"headRefOid\":\"$head\"$more,\"statusCheckRollup\":[${std.text.join(list, ",")}]}"
+}
+
+priv fn merging(status: str, permission: str, more: str) -> str {
+    "{\"data\":{\"repository\":{\"squashMergeAllowed\":true,\"mergeCommitAllowed\":false,\"rebaseMergeAllowed\":true,\"viewerDefaultMergeMethod\":\"SQUASH\",\"viewerPermission\":\"$permission\",\"pullRequest\":{\"id\":\"PR_x\",\"mergeStateStatus\":\"$status\",\"viewerCanEnableAutoMerge\":true$more}}}}"
+}
+
+const QUEUE: str = ",\"isMergeQueueEnabled\":true"
+
+priv fn labels(a: hotfoot.app.App) -> str {
+    let .Menu { choices, .. } = a.mode else { return "" }
+    let out: Vec<str> = []
+    for c in choices { out.push("${std.text.from_scalar(c.key.to_u32())} ${c.label}") }
+    std.text.join(out, "; ")
+}
+
+/// An app whose pull request GitHub describes like this.
+priv fn with(root: str, status: str, permission: str, more: str, pull_more: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    a.heard_pull(true, pull(a.repo.commits[0].hash, [("ci", "SUCCESS")], pull_more), "")
+    let _ = a.finished(.Merging, true, merging(status, permission, more), "")
+    a
+}
+
+/// Presses `m` and `key`, agrees, and answers the command.
+priv fn choose(mut a: hotfoot.app.App, key: u32) -> str needs { std.sys.Host } {
+    a.mode = .Browse
+    a.busy = .None
+    let _ = a.key(.Changes, 'm', 0)
+    let first = a.key(.Changes, key, 0)
+    if first is .Run { argv, .. } { return std.text.join(argv, " ") }
+    if a.key(.Changes, 'y', 0) is .Run { argv, .. } { std.text.join(argv, " ") } else { "" }
+}
+
+test "a pull request that is ready merges in the ways the repository allows, at the commit on screen" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = with(t.path(), "CLEAN", "WRITE", "", "")?
+        let head = a.repo.commits[0].hash.clone()
+        let _ = a.key(.Changes, 'm', 0)
+        assert labels(a) == "s squash and merge; r rebase and merge"
+        assert choose(mut a, 's') == "gh pr merge 7 --match-head-commit $head --squash"
+        assert choose(mut a, 'r') == "gh pr merge 7 --match-head-commit $head --rebase"
+        assert choose(mut a, 'q') == "" && choose(mut a, '!') == ""
+        let _ = a.finished(.Merging, true, merging("CLEAN", "WRITE", "").replace("\"mergeCommitAllowed\":false", "\"mergeCommitAllowed\":true").replace("\"SQUASH\"", "\"REBASE\""), "")
+        a.mode = .Browse
+        let _ = a.key(.Changes, 'm', 0)
+        assert labels(a) == "r rebase and merge; s squash and merge; m merge with a merge commit"
+        assert choose(mut a, 'm') == "gh pr merge 7 --match-head-commit $head --merge"
+    }
+}
+
+test "one that is held back merges when it is ready, or now for an admin" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = with(t.path(), "BLOCKED", "ADMIN", "", ",\"reviewDecision\":\"REVIEW_REQUIRED\"")?
+        let head = a.repo.commits[0].hash.clone()
+        let _ = a.key(.Changes, 'm', 0)
+        assert a.mode is .Menu { title, .. } && title == "#7 into main: it needs a review"
+        assert labels(a) == "s squash and merge when it is ready; r rebase and merge when it is ready; ! squash and merge now, past the rules, as an admin"
+        assert choose(mut a, 's') == "gh pr merge 7 --match-head-commit $head --squash --auto"
+        assert choose(mut a, '!') == "gh pr merge 7 --match-head-commit $head --squash --admin"
+        let _ = a.finished(.Merging, true, merging("BLOCKED", "WRITE", ",\"autoMergeRequest\":{\"mergeMethod\":\"SQUASH\"}"), "")
+        a.mode = .Browse
+        let _ = a.key(.Changes, 'm', 0)
+        assert labels(a) == "d stop it from merging when it is ready"
+        assert choose(mut a, 'd') == "gh pr merge 7 --disable-auto"
+    }
+}
+
+test "with a merge queue it joins the queue, shows its place, and can leave" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = with(t.path(), "CLEAN", "WRITE", QUEUE, "")?
+        let head = a.repo.commits[0].hash.clone()
+        let _ = a.key(.Changes, 'm', 0)
+        assert labels(a) == "q add it to the merge queue"
+        assert choose(mut a, 'q') == "gh pr merge 7 --match-head-commit $head"
+        let _ = a.finished(.Merging, true, merging("CLEAN", "ADMIN", "$QUEUE,\"isInMergeQueue\":true,\"mergeQueueEntry\":{\"position\":2,\"state\":\"QUEUED\"}"), "")
+        let .Some(p) = a.pull_request else { assert false; return }
+        assert hotfoot.view.pull_health(p).0 == "\u{25cf} number 2 in the queue"
+        a.mode = .Browse
+        a.busy = .None
+        let _ = a.key(.Changes, 'm', 0)
+        assert labels(a) == "d take it out of the merge queue, where it is number 2"
+        assert choose(mut a, 'd').starts_with("gh api graphql -f id=PR_x -f query=mutation(")
+    }
+}
+
+test "nothing merges without the right, with conflicts, as a draft, or before GitHub has answered" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = with(t.path(), "CLEAN", "READ", "", "")?
+        let _ = a.key(.Changes, 'm', 0)
+        assert a.failed && a.mode is .Browse
+        let _ = a.finished(.Merging, true, merging("DIRTY", "ADMIN", QUEUE, ), "")
+        let _ = a.key(.Changes, 'm', 0)
+        assert a.message == "#7 can't be merged: it conflicts with main" && a.mode is .Browse
+        a.heard_pull(true, pull(a.repo.commits[0].hash, [], ",\"isDraft\":true"), "")
+        let _ = a.finished(.Merging, true, merging("BLOCKED", "ADMIN", ""), "")
+        let _ = a.key(.Changes, 'm', 0)
+        assert labels(a) == "y mark it ready for review"
+        assert choose(mut a, 'y') == "gh pr ready 7"
+        a.mode = .Browse
+        a.busy = .None
+        a.pull_request = .None
+        a.heard_pull(true, pull(a.repo.commits[0].hash, [], ""), "")
+        let _ = a.key(.Changes, 'm', 0)
+        assert a.message.starts_with("Still asking GitHub") && a.wants(.Merging) is .Run { .. }
+    }
+}
+
+test "after a push the checks are those that start, not those that passed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.press(mut a, "P\n")?
+        let old = a.repo.commits[0].hash.clone()
+        let done: Vec<(str, str)> = [("ci", "SUCCESS"), ("lint", "SUCCESS")]
+        a.heard_pull(true, pull(old, done, ""), "")
+        let _ = a.finished(.Merging, true, merging("CLEAN", "WRITE", ""), "")
+        assert !waiting(a)
+
+        hotfoot.history_tests.commit(work, "two.txt", "2\n", "two")?
+        a.refresh()
+        assert !waiting(a)
+        a.pull_at = std.sys.Clock.now()
+        hotfoot.history_tests.press(mut a, "P")?
+        assert a.repo.to_push == 0 && a.pull_request is .Some(_) && waiting(a)
+        assert a.wants(.PullRequest) is .Run { .. }
+        let _ = a.key(.Changes, 'm', 0)
+        assert a.failed && a.mode is .Browse
+
+        a.heard_pull(true, pull(old, done, ""), "")
+        assert waiting(a)
+        let new = a.repo.commits[0].hash.clone()
+        a.heard_pull(true, pull(new, [], ""), "")
+        assert waiting(a)
+        let _ = a.key(.Changes, 'm', 0)
+        assert a.mode is .Browse && a.message.starts_with("Still asking GitHub")
+        a.heard_pull(true, pull(new, [("lint", "")], ""), "")
+        a.heard_pull(true, pull(new, [("lint", "SUCCESS")], ""), "")
+        assert waiting(a) && a.motion.cheer_at == 0
+        a.heard_pull(true, pull(new, [("lint", "SUCCESS"), ("ci", "")], ""), "")
+        assert !waiting(a)
+    }
+}
+
+test "a second push while checks start still waits for as many checks" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.press(mut a, "P\n")?
+        a.heard_pull(true, pull(a.repo.commits[0].hash, [("ci", "SUCCESS"), ("lint", "SUCCESS")], ""), "")
+        let listed: Vec<(str, str)> = []
+        for n in ["two", "three"] {
+            hotfoot.history_tests.commit(work, "$n.txt", "$n\n", n)?
+            a.refresh()
+            hotfoot.history_tests.press(mut a, "P")?
+            a.heard_pull(true, pull(a.repo.commits[0].hash, listed, ""), "")
+            assert waiting(a)
+            listed.push(("lint", "SUCCESS"))
+        }
+        a.heard_pull(true, pull(a.repo.commits[0].hash, [("other", "SUCCESS")], "").replace("\"number\":7", "\"number\":8"), "")
+        assert !waiting(a)
+    }
+}
+
+test "the question before a merge says what is not in it and what has not passed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.press(mut a, "P\n")?
+        let head = a.repo.commits[0].hash.clone()
+        hotfoot.history_tests.commit("${t.path()}/work", "two.txt", "2\n", "two")?
+        a.refresh()
+        a.heard_pull(true, pull(head, [("ci", "FAILURE"), ("lint", "")], ""), "")
+        let _ = a.finished(.Merging, true, merging("UNSTABLE", "WRITE", ""), "")
+        let _ = a.key(.Changes, 'm', 0)
+        let _ = a.key(.Changes, 's', 0)
+        assert a.mode is .Confirm { text, .. } && text == "Squash and merge #7 into main (1 commit here is not pushed, 1 check failed, 1 check still running)?"
+    }
+}
+
+test "the pull request pane shows the queue, waiting to merge, and checks that start" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.press(mut a, "P\n")?
+        let old = a.repo.commits[0].hash.clone()
+        a.heard_pull(true, pull(old, [("ci", "SUCCESS")], ""), "")
+        a.select(0)
+        for (more, want) in [(",\"autoMergeRequest\":{\"mergeMethod\":\"SQUASH\"}", "\u{25cf} Merges when it is ready"), ("$QUEUE,\"isInMergeQueue\":true,\"mergeQueueEntry\":{\"position\":3}", "\u{25cf} In the merge queue, number 3")] {
+            let _ = a.finished(.Merging, true, merging("CLEAN", "WRITE", more), "")
+            assert a.diff.rows.find_index({ r => r.text == want }) is .Some(_)
+        }
+        hotfoot.history_tests.commit("${t.path()}/work", "two.txt", "2\n", "two")?
+        a.refresh()
+        hotfoot.history_tests.press(mut a, "P")?
+        a.select(0)
+        assert a.diff.rows.find_index({ r => r.text == "\u{25cf} Starting for the last push" }) is .Some(_)
+    }
+}
+
+priv fn waiting(a: hotfoot.app.App) -> bool {
+    let .Some(p) = a.pull_request else { return false }
+    p.waiting && hotfoot.view.pull_health(p).0 == "\u{25cf} checks starting"
+}
+
+test "a commit that someone else pushed is not taken for an older one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.press(mut a, "P\n")?
+        a.heard_pull(true, pull("0123456789012345678901234567890123456789", [("ci", "SUCCESS")], ""), "")
+        assert a.pull_request is .Some(p) && !p.waiting
+    }
+}
+
+test "unresolved review threads appear in the pull request summary" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        a.heard_pull(true, "{\"number\":7,\"title\":\"t\",\"state\":\"OPEN\",\"baseRefName\":\"main\",\"headRefName\":\"feat\"}", "")
+        a.heard_merging("{\"data\":{\"repository\":{\"squashMergeAllowed\":true,\"viewerPermission\":\"ADMIN\",\"pullRequest\":{\"id\":\"PR_1\",\"mergeStateStatus\":\"BLOCKED\",\"reviewThreads\":{\"nodes\":[{\"isResolved\":false},{\"isResolved\":true},{\"isResolved\":false}]}}}}}")
+        a.select(0)
+        a.show_selected()
+        assert a.diff.rows.find_index({ r => r.text == "\u{25cf} 2 unresolved review threads" }) is .Some(_)
+    }
+}

@@ -1,0 +1,206 @@
+/// What moves after a change, and that it stops.
+namespace hotfoot.motion_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+const LATER: u64 = 5_000_000_000
+
+priv fn ghosts(a: hotfoot.app.App) -> u64 {
+    let n: u64 = 0
+    for l in a.lines { if l is .Ghost(_) { n += 1 } }
+    n
+}
+
+test "badges turn one by one from the oldest while commits are signed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        for n in ["two", "three"] { hotfoot.history_tests.commit(work, "$n.txt", "$n\n", n)? }
+        a.refresh()
+        assert a.badge_of(0) is .Plain
+        a.busy = .Some(.Sign)
+        std.sys.Fs.make_dir_all("$work/.git/rebase-merge")?
+        assert a.tick(a.read_at + 1000)
+        assert a.badge_of(2) is .Waiting(_) && a.badge_of(1) is .Later && a.badge_of(0) is .Later && a.badge_of(3) is .Plain
+        std.sys.write_text("$work/.git/rebase-merge/done", "pick 1 # one\nupdate-ref refs/heads/x\npick 2 # two\n")?
+        assert a.tick(a.read_at + 2000)
+        assert a.badge_of(2) is .Flash && a.badge_of(1) is .Waiting(_) && a.badge_of(0) is .Later
+        assert a.tick(a.read_at + LATER)
+        assert a.badge_of(2) is .Signed
+        a.busy = .None
+        assert !a.tick(a.read_at + LATER)
+    }
+}
+
+test "hashes cool from the oldest once their commits are pushed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.commit(work, "two.txt", "2\n", "two")?
+        a.refresh()
+        let _ = a.tick(a.read_at + LATER)
+        hotfoot.history_tests.press(mut a, "P\n")?
+        assert a.repo.upstream == "origin/feat"
+        assert a.motion.cooled.hashes == [a.repo.commits[1].hash.clone(), a.repo.commits[0].hash.clone()]
+        assert a.tick(a.read_at + 100_000_000)
+        assert (a.cooling(a.repo.commits[1].hash) ?? 0) > (a.cooling(a.repo.commits[0].hash) ?? 1000)
+        assert !a.tick(a.read_at + LATER) && a.cooling(a.repo.commits[1].hash) is .None
+    }
+}
+
+test "commits that an undo takes away dissolve above the rest, and the selection is right after" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.write_text("$work/new.txt", "n\n")?
+        let _ = git(work, ["add", "new.txt"])
+        a.refresh()
+        hotfoot.history_tests.press(mut a, "cbrand new\n")?
+        assert a.repo.commits[0].subject == "brand new"
+        let _ = a.tick(a.read_at + LATER)
+        hotfoot.history_tests.press(mut a, "zy")?
+        assert a.repo.commits[0].subject == "feat one" && ghosts(a) == 1
+        let hash = a.motion.ghosts[0].hash.clone()
+        assert a.tick(a.read_at + 100_000_000)
+        let some = a.left(hash)
+        assert a.tick(a.read_at + 300_000_000) && a.left(hash) < some
+        assert !a.tick(a.read_at + LATER) && ghosts(a) == 0
+        assert a.selected() is .Some(_)
+    }
+}
+
+test "a pull request lights up when its last check passes, and only then" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        for (state, lit) in [("SUCCESS", false), ("", false), ("SUCCESS", true), ("SUCCESS", false), ("", false), ("FAILURE", false)] {
+            let status = if state.len() == 0 { "IN_PROGRESS" } else { "COMPLETED" }
+            a.heard_pull(true, "{\"number\":7,\"title\":\"t\",\"state\":\"OPEN\",\"headRefName\":\"feat\",\"baseRefName\":\"main\",\"headRefOid\":\"${a.repo.commits[0].hash}\",\"statusCheckRollup\":[{\"__typename\":\"CheckRun\",\"name\":\"ci\",\"status\":\"$status\",\"conclusion\":\"$state\"}]}", "")
+            assert a.pull_request is .Some(_)
+            assert (a.motion.cheer_at > 0) == lit
+            let _ = a.tick(a.pull_at + LATER)
+            assert a.motion.cheer_at == 0
+        }
+    }
+}
+
+test "nothing moves with hotfoot.motion off" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = "${t.path()}/work"
+        let a = hotfoot.history_tests.start(t.path())?
+        assert a.repo.motion
+        let _ = git(work, ["config", "hotfoot.motion", "false"])
+        let _ = git(work, ["config", "core.editor", "nvim -f"])
+        a.refresh()
+        assert !a.repo.motion && a.repo.editor == "nvim -f"
+        hotfoot.history_tests.commit(work, "two.txt", "2\n", "two")?
+        a.refresh()
+        assert !a.tick(a.read_at + 1)
+        hotfoot.history_tests.press(mut a, "P\n")?
+        assert !a.tick(a.read_at + 1)
+        let _ = git(work, ["reset", "--quiet", "--hard", "HEAD~1"])
+        a.refresh()
+        assert !a.tick(a.read_at + 1) && ghosts(a) == 0
+    }
+}
+
+test "a file glows in the list it has come into, and then no longer" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        for n in ["a", "b"] { std.sys.write_text("${t.path()}/work/$n.txt", "x\n")? }
+        a.refresh()
+        let _ = a.tick(a.read_at + LATER)
+        assert a.motion.landed.hashes.len() == 0
+        a.select(0)
+        hotfoot.history_tests.press(mut a, " ")?
+        assert a.motion.landed.hashes == ["${hotfoot.repo.Area.Staged}:a.txt"]
+        let staged = a.entries.find_index({ e => e is .File(i) && a.repo.files[i].area == .Staged }) ?? 99
+        let g = terminal.new_grid(60, 20)
+        hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+        let y = a.header + (a.lines.find_index({ l => l is .Item(e) && e == staged }) ?? 0)
+        assert terminal.cell_style(g, 30, y).bg == a.palette().glow(a.palette().green, a.palette().bg, 0)
+        a.cursor = staged
+        hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+        assert terminal.cell_style(g, 30, y).bg == a.palette().glow(a.palette().green, a.palette().selected, 0)
+        a.cursor = 0
+        assert !a.tick(a.read_at + LATER)
+        hotfoot.view.paint_pane(mut g, mut a, .Changes, true)
+        assert terminal.cell_style(g, 30, y).bg == a.palette().bg
+    }
+}
+
+/// The headings and commits down to those of main.
+priv fn listed(a: hotfoot.app.App) -> str {
+    let out: Vec<str> = []
+    for l in a.lines {
+        if l is .Heading(text) { if text == "origin/main" { break }; out.push("[$text]") }
+        if l is .Item(e) && a.entries[e] is .Commit(i) { out.push(a.repo.commits[i].subject.clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+test "the name of the remote branch climbs past the commits that are pushed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.history_tests.press(mut a, "P\n")?
+        assert listed(a) == "feat one"
+        let _ = a.tick(a.read_at + LATER)
+        assert listed(a) == "[origin/feat] feat one"
+        for n in ["two", "three"] { hotfoot.history_tests.commit("${t.path()}/work", "$n.txt", "$n\n", n)? }
+        a.refresh()
+        let _ = a.tick(a.read_at + LATER)
+        hotfoot.history_tests.press(mut a, "P")?
+        assert listed(a) == "three two [origin/feat] feat one"
+        let _ = a.tick(a.read_at + 170_000_001)
+        assert listed(a) == "three [origin/feat] two feat one"
+        let _ = a.tick(a.read_at + 340_000_001)
+        assert listed(a) == "[origin/feat] three two feat one"
+        assert !a.tick(a.read_at + LATER) && listed(a) == "[origin/feat] three two feat one"
+    }
+}
+
+priv fn checks(passed: u64, failed: u64, running: u64) -> str {
+    let all: Vec<str> = []
+    for (n, said) in [(passed, "SUCCESS"), (failed, "FAILURE"), (running, "")] { for _ in 0..n { all.push("{\"name\":\"c${all.len()}\",\"conclusion\":\"$said\"}") } }
+    "{\"number\":7,\"state\":\"OPEN\",\"headRefName\":\"feat\",\"headRefOid\":\"abc\",\"statusCheckRollup\":[${std.text.join(all, ",")}]}"
+}
+
+test "checks have a dot each, which come in one by one, and a failure turns the row red once" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let _ = a.finished(.PullRequest, true, checks(1, 0, 4), "")
+        let .Some(first) = a.pull_request else { assert false; return }
+        assert hotfoot.view.check_dots(first, a.dots_shown()) == (1, 0, 4) && a.alarm() == 0
+        let _ = a.finished(.PullRequest, true, checks(3, 1, 1), "")
+        let .Some(p) = a.pull_request else { assert false; return }
+        assert hotfoot.view.check_dots(p, a.dots_shown()) == (1, 0, 4)
+        let _ = a.tick(a.pull_at + 90_000_001)
+        assert hotfoot.view.check_dots(p, a.dots_shown()) == (2, 0, 3)
+        let _ = a.tick(a.pull_at + 450_000_000)
+        assert hotfoot.view.check_dots(p, a.dots_shown()) == (3, 1, 1) && a.alarm() == 1000
+        assert !a.tick(a.pull_at + LATER) && a.alarm() == 0
+    }
+}
+
+test "many checks share ten dots, and a single failure keeps its own" {
+    let p = std.json.decode<hotfoot.app.PullRequest>(checks(50, 1, 9))?
+    assert hotfoot.view.check_dots(p, .None) == (8, 1, 1)
+    let all = std.json.decode<hotfoot.app.PullRequest>(checks(59, 1, 0))?
+    assert hotfoot.view.check_dots(all, .None) == (9, 1, 0)
+    assert hotfoot.view.check_dots(std.json.decode<hotfoot.app.PullRequest>(checks(0, 0, 0))?, .None) == (0, 0, 0)
+}

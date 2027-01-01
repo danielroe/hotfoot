@@ -1,0 +1,36 @@
+/// The marks beside files, branches and pull requests: icons of a Nerd Font, or letters and signs with
+/// `git config hotfoot.icons false`.
+namespace hotfoot.icon
+
+pub fn signature(s: hotfoot.repo.Signature, icons: bool, pal: hotfoot.theme.Palette) -> (str, terminal.Color) {
+    match s {
+        .Good | .Signed => (if icons { "\u{f456}" } else { "\u{2713}" }, pal.green),
+        .Unsigned => (if icons { "\u{f52a}" } else { "\u{25cb}" }, pal.yellow),
+        .Bad => (if icons { "\u{f421}" } else { "\u{2717}" }, pal.red),
+    }
+}
+
+/// Whether a branch icon is for a local or remote branch.
+@derive(Copy, Eq)
+pub enum BranchKind { Local, Remote }
+
+/// A branch here, or one on a remote. Nothing without icons, as the name says it too.
+pub fn branch(kind: BranchKind, icons: bool) -> str { if !icons { "" } else if kind == .Remote { "\u{f4ac} " } else { "\u{f418} " } }
+
+/// The state of a pull request: `open`, `draft`, `merged` or `closed`.
+pub fn pull(state: str, icons: bool) -> str {
+    if !icons { return "" }
+    match state { "merged" => "\u{f419} ", "closed" => "\u{f4dc} ", "draft" => "\u{f4dd} ", _ => "\u{f407} " }
+}
+
+/// What happened to a file, from its letter in `git status`.
+pub fn file(status: u8, icons: bool, pal: hotfoot.theme.Palette) -> (str, terminal.Color) {
+    let (icon, colour) = match status {
+        'A' | '?' => ("\u{f457}", pal.green),
+        'D' => ("\u{f458}", pal.red),
+        'U' => ("\u{f421}", pal.red),
+        'R' | 'C' => ("\u{f45a}", pal.cyan),
+        _ => ("\u{f459}", pal.yellow),
+    }
+    (if icons { icon } else { std.text.from_scalar(status.to_u32()) }, colour)
+}
