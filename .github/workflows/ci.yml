@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main, init]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: blood-0.0.28-linux-x86_64.tar.gz
+          - os: macos-latest
+            asset: blood-0.0.28-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Blood 0.0.28
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/${{ matrix.asset }}" \
+            | tar -xz -C "$RUNNER_TEMP/blood"
+          BLOOD_DIR="$(dirname "$(find "$RUNNER_TEMP/blood" -maxdepth 2 -name blood -type f | head -n 1)")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: |
+          blood --version
+          git --version
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: blood build -o hotfoot && ./hotfoot --version

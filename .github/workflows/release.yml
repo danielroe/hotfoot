@@ -1,0 +1,313 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      blood_version: ${{ steps.meta.outputs.blood_version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read and validate metadata
+        id: meta
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          pkg_version="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+          main_version="$(sed -n 's/^const VERSION: str = "\([^"]*\)".*/\1/p' main.blood | head -n 1)"
+          blood_version="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+
+          if [ -z "$pkg_version" ] || [ -z "$main_version" ] || [ -z "$blood_version" ]; then
+            echo "::error::Failed to read version or toolchain from package.blood / main.blood"
+            exit 1
+          fi
+
+          if [ "$pkg_version" != "$main_version" ]; then
+            echo "::error::Version mismatch: package.blood has $pkg_version, main.blood has $main_version"
+            exit 1
+          fi
+
+          if [[ "$REF" == refs/tags/v* ]]; then
+            tag="$REF_NAME"
+            tag_version="${tag#v}"
+            if [ "$tag_version" != "$pkg_version" ]; then
+              echo "::error::Tag $tag does not match package.blood version $pkg_version"
+              exit 1
+            fi
+          else
+            tag="v${pkg_version}"
+          fi
+
+          prerelease="false"
+          if [[ "$pkg_version" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          {
+            echo "version=$pkg_version"
+            echo "tag=$tag"
+            echo "blood_version=$blood_version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Blood
+        env:
+          BLOOD_VERSION: ${{ steps.meta.outputs.blood_version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/blood"
+          BLOOD_DIR="$(dirname "$(find "$RUNNER_TEMP/blood" -maxdepth 2 -name blood -type f | head -n 1)")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+
+      - name: Check, lint and test
+        run: |
+          blood check
+          blood lint
+          blood test
+
+  build:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            blood_platform: macos-arm64
+            target: ""
+            cpu: ""
+            can_run: "true"
+          - name: macos-x86_64
+            os: macos-latest
+            blood_platform: macos-arm64
+            target: x86_64-apple-darwin
+            cpu: generic
+            can_run: "false"
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            blood_platform: linux-x86_64
+            target: ""
+            cpu: generic
+            can_run: "true"
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            blood_platform: linux-arm64
+            target: ""
+            cpu: generic
+            can_run: "true"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Blood
+        env:
+          BLOOD_VERSION: ${{ needs.verify.outputs.blood_version }}
+          BLOOD_PLATFORM: ${{ matrix.blood_platform }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${BLOOD_PLATFORM}.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/blood"
+          BLOOD_DIR="$(dirname "$(find "$RUNNER_TEMP/blood" -maxdepth 2 -name blood -type f | head -n 1)")"
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CPU: ${{ matrix.cpu }}
+          CAN_RUN: ${{ matrix.can_run }}
+          NAME: ${{ matrix.name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          BLOOD_OBJ_CACHE: "0"
+        run: |
+          args=(build --release -o hotfoot)
+          if [ -n "$TARGET" ]; then
+            args+=(--target "$TARGET")
+          fi
+          if [ -n "$CPU" ]; then
+            export BLOOD_CPU="$CPU"
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            export BLOOD_NO_RELR=1
+          fi
+
+          blood "${args[@]}"
+
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            strip hotfoot
+          fi
+
+          file hotfoot
+          if [ "$CAN_RUN" = "true" ]; then
+            actual="$(./hotfoot --version)"
+            expected="hotfoot ${VERSION}"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Expected '$expected', got '$actual'"
+              exit 1
+            fi
+          elif [ "$NAME" = "macos-x86_64" ]; then
+            file hotfoot | grep -q "Mach-O 64-bit executable x86_64"
+          fi
+
+      - name: Package tarball
+        env:
+          NAME: ${{ matrix.name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          stage="hotfoot-${VERSION}-${NAME}"
+          mkdir -p "$RUNNER_TEMP/dist/${stage}/rex"
+          cp hotfoot "$RUNNER_TEMP/dist/${stage}/hotfoot"
+          cp README.md "$RUNNER_TEMP/dist/${stage}/README.md"
+          cp rex/init.lua "$RUNNER_TEMP/dist/${stage}/rex/init.lua"
+          for f in LICENCE LICENSE; do
+            if [ -f "$f" ]; then
+              cp "$f" "$RUNNER_TEMP/dist/${stage}/${f}"
+            fi
+          done
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/dist/${stage}.tar.gz" -C "$RUNNER_TEMP/dist" "$stage"
+          rm -rf "$RUNNER_TEMP/dist/${stage}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hotfoot-${{ matrix.name }}
+          path: ${{ runner.temp }}/dist/hotfoot-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [verify, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hotfoot-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          (cd dist && sha256sum hotfoot-*.tar.gz | sort -k2 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          flags=(--title "$TAG" --generate-notes)
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+
+          gh release create "$TAG" dist/hotfoot-*.tar.gz dist/SHA256SUMS.txt "${flags[@]}"
+
+  homebrew:
+    needs: [verify, build, release]
+    if: always() && needs.verify.result == 'success' && needs.build.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hotfoot-*
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+
+      - name: Render and validate Homebrew formula
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha() {
+            shasum -a 256 "$RUNNER_TEMP/dist/hotfoot-${VERSION}-${1}.tar.gz" | awk '{print $1}'
+          }
+
+          scripts/render-homebrew-formula.sh \
+            "$VERSION" \
+            "$(sha macos-arm64)" \
+            "$(sha macos-x86_64)" \
+            "$(sha linux-arm64)" \
+            "$(sha linux-x86_64)" \
+            "$REPO" \
+            > "$RUNNER_TEMP/hotfoot.rb"
+
+          scratch_tap="$(brew --repo)/Library/Taps/local/homebrew-hotfoot-check"
+          rm -rf "$scratch_tap"
+          trap 'brew untrust local/hotfoot-check >/dev/null 2>&1 || true; rm -rf "$scratch_tap"' EXIT
+          mkdir -p "$scratch_tap/Formula"
+          cp "$RUNNER_TEMP/hotfoot.rb" "$scratch_tap/Formula/hotfoot.rb"
+          if brew trust --help >/dev/null 2>&1; then
+            brew trust local/hotfoot-check
+          fi
+          brew readall --os=all --arch=all --aliases local/hotfoot-check
+          brew style "$scratch_tap/Formula/hotfoot.rb"
+
+      - name: Check tap credentials
+        id: tap
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.verify.outputs.prerelease != 'true'
+        env:
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          if [ -n "$TAP_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY secret is not set; skipping push to danielroe/homebrew-tap"
+            {
+              echo "### Formula/hotfoot.rb (not pushed: HOMEBREW_TAP_DEPLOY_KEY unset)"
+              echo '```ruby'
+              cat "$RUNNER_TEMP/hotfoot.rb"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Checkout danielroe/homebrew-tap
+        if: steps.tap.outputs.has_key == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: danielroe/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: homebrew-tap
+
+      - name: Update danielroe/homebrew-tap
+        if: steps.tap.outputs.has_key == 'true'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir -p homebrew-tap/Formula
+          cp "$RUNNER_TEMP/hotfoot.rb" homebrew-tap/Formula/hotfoot.rb
+          cd homebrew-tap
+          if git diff --quiet Formula/hotfoot.rb && [ -z "$(git ls-files --others --exclude-standard Formula/hotfoot.rb)" ]; then
+            echo "Formula/hotfoot.rb is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/hotfoot.rb
+          git commit -m "hotfoot ${VERSION}"
+          git push
