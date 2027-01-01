@@ -18,7 +18,7 @@ jobs:
       blood_version: ${{ steps.meta.outputs.blood_version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Read and validate metadata
         id: meta
@@ -114,7 +114,7 @@ jobs:
             can_run: "true"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Clang (Linux)
         if: runner.os == 'Linux'
@@ -187,7 +187,7 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/dist/${stage}.tar.gz" -C "$RUNNER_TEMP/dist" "$stage"
           rm -rf "$RUNNER_TEMP/dist/${stage}"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hotfoot-${{ matrix.name }}
           path: ${{ runner.temp }}/dist/hotfoot-*.tar.gz
@@ -200,7 +200,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: hotfoot-*
           path: dist
@@ -230,9 +230,9 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_FROM_API: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: hotfoot-*
           path: ${{ runner.temp }}/dist
@@ -288,7 +288,7 @@ jobs:
 
       - name: Checkout danielroe/homebrew-tap
         if: steps.tap.outputs.has_key == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: danielroe/homebrew-tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
