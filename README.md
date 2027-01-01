@@ -1,0 +1,133 @@
+# hotfoot
+
+A very fast, opinionated git client for your terminal, with first-class support for [Rex](https://www.superlogical.com/rex). Written in [Blood](https://blood-lang.org).
+
+hotfoot shows your branch as a single column, with a diff in a separate pane. You can:
+
+- Stage files, changes or single lines, and make simple changes directly in the diff.
+- Reword, reorder, fold, split and drop commits - or undo it.
+- See conflicts before you merge or rebase, and resolve them in the diff.
+- See unsigned commits, and resign them in place.
+- Push a whole branch or a single commit to any branch, without checking it out.
+- Check out, follow and merge pull requests, and work with [stacks](https://github.com/github/gh-stack) of them.
+- Compare and view images in terminals with Kitty graphics.
+
+git operations are powered under the hood by `git` or `gh`.
+
+## Install
+
+With Homebrew (preferred if you want to use it with Rex):
+
+```sh
+brew install danielroe/tap/hotfoot
+```
+
+With [mise](https://mise.jdx.dev):
+
+```sh
+mise use -g github:danielroe/hotfoot
+```
+
+Or download an archive for macOS or Linux from the [releases page](https://github.com/danielroe/hotfoot/releases).
+
+You need Git 2.38 or newer. Two more tools are optional:
+
+- [`gh`](https://cli.github.com) for pull requests and forks
+- `gh extension install github/gh-stack` for stacks
+
+Then run `hotfoot` in a repository, and press <kbd>?</kbd> to see the keys.
+
+## Use it in Rex
+
+You need Rex Server 1.1.0-preview.4 or newer.
+
+1. Copy the contents of [`rex/init.lua`](rex/init.lua) into `~/.config/rex/init.lua`. Homebrew installs a copy at `$(brew --prefix)/share/hotfoot/rex/init.lua`.
+2. Run `rex config reload`.
+3. Press <kbd>Ctrl</kbd>+<kbd>A</kbd>, then <kbd>Shift</kbd>+<kbd>G</kbd>, to open hotfoot over the current tab.
+
+If Rex can't find `hotfoot`, which is likely if you installed it with mise, set `HOTFOOT` in that file to its full path.
+
+hotfoot's actions are also in Rex's command palette, and you can bind keys to them by name, such as `dev.roe.hotfoot.push`.
+
+Rex hasn't published its plugin protocol yet, so a Rex update may break this. Running `hotfoot` in a terminal doesn't depend on it.
+
+## Keys
+
+These are enough to get going. <kbd>?</kbd> shows the rest, and the bottom line shows what you can do with the selected row.
+
+| Key | |
+| --- | --- |
+| <kbd>j</kbd> <kbd>k</kbd> | move |
+| <kbd>Tab</kbd> | switch pane |
+| <kbd>/</kbd> | search the pane |
+| <kbd>e</kbd> | open in your editor |
+| <kbd>z</kbd> | undo the last commit, rebase or other rewrite |
+| <kbd>q</kbd> | quit |
+| **Changes** | |
+| <kbd>Space</kbd> | stage or unstage a file, a folder, or a change in the diff |
+| <kbd>v</kbd> <kbd>x</kbd> | in the diff, select lines or mark several changes for <kbd>Space</kbd> |
+| <kbd>a</kbd> | stage or unstage everything |
+| <kbd>c</kbd> | commit what is staged, or everything if nothing is |
+| <kbd>d</kbd> | discard a file's unstaged changes |
+| <kbd>Z</kbd> | stash |
+| **Commits** | |
+| <kbd>Space</kbd> | pick up a commit, move it with <kbd>j</kbd> <kbd>k</kbd>, and put it down with <kbd>Space</kbd> |
+| <kbd>r</kbd> <kbd>f</kbd> <kbd>d</kbd> | reword it, fold it into the one below, or drop it |
+| <kbd>A</kbd> | add what is staged to it |
+| <kbd>S</kbd> | sign every unsigned commit on the branch |
+| <kbd>w</kbd> | everything else, such as changing its author or moving it to another branch |
+| **Branches** | |
+| <kbd>p</kbd> <kbd>P</kbd> | pull, push |
+| <kbd>t</kbd> | push somewhere else, such as another branch or your fork |
+| <kbd>u</kbd> | fetch main and rebase onto it |
+| <kbd>b</kbd> | switch branch, make one, or check out a pull request |
+| <kbd>m</kbd> | merge the pull request, or continue or abort a rebase |
+| <kbd>o</kbd> | open the pull request in your browser, or make one |
+| <kbd>s</kbd> | work with a stack |
+
+## Configure
+
+Settings live in your git config:
+
+```sh
+git config --global hotfoot.theme light   # or dark (the default), or ansi for your terminal's own colours
+git config --global hotfoot.icons false   # if you don't use a Nerd Font
+git config --global hotfoot.motion false  # no animation
+```
+
+Terminals without truecolor always get the `ansi` theme.
+
+Your editor is the first of `GIT_EDITOR`, git's `core.editor`, `VISUAL` and `EDITOR` that is set, then Helix if you have it, then vi. Rex doesn't pass your shell's variables to plugins, so set `core.editor` if you use hotfoot there.
+
+## Good to know
+
+**Colours.** Bright = unpushed. Yellow = unsigned. Red = bad signature. Dot = commits that arrived while you were away. Green **A** = commits that last changed the lines you have staged; pressing <kbd>A</kbd> on one adds those lines to it.
+
+**Undo.** <kbd>z</kbd> remembers the last 50 actions in each worktree, even after a restart. You can't undo a push.
+
+**Splitting a commit.** Select the commit, go to its diff, and press <kbd>Space</kbd> on a change. It can go into a new commit before or after, or back to staged if it's the last commit.
+
+**Conflicts.** If conflicts occur in a rebase, hotfoot will wait for you to resolve them. In the diff, <kbd>Space</kbd> takes the side at the cursor, <kbd>x</kbd> takes both, and <kbd>i</kbd> lets you edit a line. When a file is done, <kbd>Space</kbd> stages it, and <kbd>m</kbd> continues the rebase.
+
+**Failed checks.** In the pull request pane, pressing <kbd>Enter</kbd> on a failed GitHub Actions check shows its log, and you can open it in your browser with <kbd>o</kbd>.
+
+## Build from source
+
+You need Blood 0.0.28 and Clang 16 or newer.
+
+```sh
+blood build --release -o hotfoot
+cp hotfoot ~/.local/bin/
+```
+
+Before you send a change, run:
+
+```sh
+blood check
+blood lint
+blood test
+```
+
+## Licence
+
+[MIT](LICENCE)
