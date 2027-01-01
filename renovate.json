@@ -1,0 +1,46 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>danielroe/renovate"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^package\\.blood$/"
+      ],
+      "matchStrings": [
+        "toolchain:\\s*\"(?<currentValue>[^\"]+)\""
+      ],
+      "depNameTemplate": "anomalyco/blood",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Keep Ubuntu 24.04 on release builds to preserve the Linux glibc floor",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchFileNames": [
+        ".github/workflows/release.yml"
+      ],
+      "matchPackageNames": [
+        "ubuntu"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Surface Blood updates on the Dependency Dashboard only; bumping toolchain also needs blood pkg update",
+      "matchDatasources": [
+        "github-releases"
+      ],
+      "matchPackageNames": [
+        "anomalyco/blood"
+      ],
+      "groupName": "blood toolchain",
+      "dependencyDashboardApproval": true
+    }
+  ]
+}

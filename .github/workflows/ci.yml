@@ -12,9 +12,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            asset: blood-0.0.28-linux-x86_64.tar.gz
+            blood_platform: linux-x86_64
           - os: macos-latest
-            asset: blood-0.0.28-macos-arm64.tar.gz
+            blood_platform: macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,11 +23,18 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang
 
-      - name: Install Blood 0.0.28
+      - name: Install Blood
         shell: bash
+        env:
+          BLOOD_PLATFORM: ${{ matrix.blood_platform }}
         run: |
+          blood_version="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)"
+          if [ -z "$blood_version" ]; then
+            echo "::error::Failed to read toolchain from package.blood"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/${{ matrix.asset }}" \
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${blood_version}/blood-${blood_version}-${BLOOD_PLATFORM}.tar.gz" \
             | tar -xz -C "$RUNNER_TEMP/blood"
           BLOOD_DIR="$(dirname "$(find "$RUNNER_TEMP/blood" -maxdepth 2 -name blood -type f | head -n 1)")"
           echo "$BLOOD_DIR" >> "$GITHUB_PATH"
