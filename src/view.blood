@@ -880,7 +880,7 @@ pub fn hints(a: hotfoot.app.App, pane: hotfoot.app.Pane) -> str {
         if a.mark is .Some(_) { return "$act these lines   x mark them   j k extend   esc cancel" }
         if a.marked.len() > 0 { return "$act what is marked   x mark more   esc clear" }
         if a.selected() is .Some(.Pull) { return "enter/l check log   m merge\u{2026}   o browser   tab back   ? help" }
-        if commit { return "space move change to its own commit   x mark several   n next   ? help" }
+        if commit { return "space move change to its own commit   i edit   x mark several   n next   ? help" }
         return "space stage change   v lines   x mark   n next   i edit   e editor   ? help"
     }
     match a.selected() ?? hotfoot.app.Entry.Pull {
@@ -896,7 +896,7 @@ pub fn hints(a: hotfoot.app.App, pane: hotfoot.app.Pane) -> str {
     }
 }
 
-const HELP: [(str, str); 48] = [
+const HELP: [(str, str); 49] = [
     ("", "Anywhere"),
     ("c", "commit what is staged, or everything"),
     ("S", "sign every unsigned commit on this branch"),
@@ -938,6 +938,7 @@ const HELP: [(str, str); 48] = [
     ("x", "mark several changes, for space to take them all"),
     ("i", "edit the line"),
     ("o", "add a line below"),
+    ("", "In a commit, i and o rewrite it and those above it"),
     ("n N", "next or previous change"),
     ("} {", "next or previous file in a multi-file diff"),
     ("", "Colours of commits"),

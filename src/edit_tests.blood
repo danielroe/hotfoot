@@ -1,0 +1,478 @@
+/// Changing a line of a commit from its diff, in real repositories.
+namespace hotfoot.edit_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn commit(dir: str, file: str, text: str, message: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.commit(dir, file, text, message)? }
+
+priv fn select(mut a: hotfoot.app.App, subject: str) needs { std.sys.Host } {
+    a.cursor = a.entries.find_index({ e => a.commit_of(e) is .Some(c) && c.subject == subject }) ?? 999
+    a.show_selected()
+}
+
+priv fn keys(mut a: hotfoot.app.App, text: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    for c in text.chars() {
+        let e = a.key(.Diff, if c == '\n' { terminal.KEY_ENTER } else { c }, 0)
+        hotfoot.history_tests.drive(mut a, move e)?
+    }
+}
+
+priv fn cursor_on(mut a: hotfoot.app.App, text: str) { a.diff_cursor = a.diff.rows.find_index({ r => r.text == text && !(r.kind is .File | .Note) }) ?? 9999 }
+
+/// Writes `new` over the line `old` in the diff of `subject`, or below it.
+priv fn write(mut a: hotfoot.app.App, subject: str, old: str, key: str, new: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    select(mut a, subject)
+    cursor_on(mut a, old)
+    keys(mut a, key)?
+    if a.mode is .Edit { .. } {
+        let _ = a.key(.Diff, 'u', terminal.MOD_CTRL)
+        keys(mut a, "$new\n")?
+    }
+}
+
+/// Everything that an edit and its undo have to bring back: the branches, the index, and the files.
+priv fn state(work: str) -> str needs { std.sys.Process } {
+    "${git(work, ["for-each-ref", "refs/heads"])}\n${git(work, ["ls-files", "--stage"])}\n${git(work, ["status", "--porcelain"])}\n${git(work, ["diff", "--binary"])}"
+}
+
+priv fn work_of(t: std.r#test.TempDir) -> str { "${t.path()}/work" }
+
+const TEN: str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+
+/// On `feat`: `ten` adds ten lines, `five` changes the fifth, and `far` adds another file.
+priv fn tens(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    commit(work, "t.txt", TEN, "ten")?
+    commit(work, "t.txt", TEN.replace("5\n", "five\n"), "five")?
+    commit(work, "far.txt", "far\n", "far")?
+    let a = hotfoot.app.App.new(work)
+    a.refresh()
+    a
+}
+
+test "a line that a commit added changes there and in the commits above, and nothing else does" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        let who: Vec<str> = ["log", "--format=%an %ae %aI %B", "HEAD"]
+        let _ = git(work, ["commit", "--quiet", "--amend", "--author=Someone Else <s@e.dev>", "--date=2001-02-03T04:05:06+07:00", "-m", "far\n\n# Kept.\n\nBody."])
+        std.sys.write_text("$work/new.txt", "untracked\n")?
+        std.sys.write_text("$work/f1.txt", "in progress\n")?
+        a.refresh()
+        let (said, was) = (git(work, who), state(work))
+        let raw = git(work, ["cat-file", "commit", "HEAD"]).split("\n\n")
+        write(mut a, "ten", "2", "i", "two")?
+        assert !a.failed && a.message == "Saved line 2 in \"ten\""
+        assert git(work, ["show", "HEAD~2:t.txt"]) == TEN.replace("2\n", "two\n").trim_end()
+        let now = TEN.replace("2\n", "two\n").replace("5\n", "five\n")
+        assert git(work, ["show", "HEAD:t.txt"]) == now.trim_end() && std.sys.Fs.read_text("$work/t.txt")? == now
+        assert git(work, who) == said && git(work, ["cat-file", "commit", "HEAD"]).split("\n\n")[1..].to_vec() == raw[1..].to_vec()
+        assert git(work, ["status", "--porcelain"]) == " M f1.txt\n?? new.txt"
+        assert a.repo.commits[2].subject == "ten" && a.selected() is .Some(.Commit(2))
+        assert a.diff.rows[a.diff_cursor].text == "two"
+        keys(mut a, "zy")?
+        assert state(work) == was
+    }
+}
+
+test "o adds a line below in a commit, and an unchanged line changes nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        let was = state(work)
+        write(mut a, "ten", "4", "i", "4")?
+        assert !a.failed && state(work) == was
+        write(mut a, "ten", "4", "o", "new")?
+        assert a.message == "Saved line 5 in \"ten\"" && a.diff.rows[a.diff_cursor].text == "new"
+        assert std.sys.Fs.read_text("$work/t.txt")? == TEN.replace("5\n", "new\nfive\n")
+        keys(mut a, "zy")?
+        assert state(work) == was
+    }
+}
+
+test "a line around the changes of a commit can be edited, and the cursor stays on it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        let before = git(work, ["rev-parse", "HEAD~2"])
+        write(mut a, "five", "4", "i", "four")?
+        assert git(work, ["rev-parse", "HEAD~2"]) == before
+        assert git(work, ["show", "HEAD~1:t.txt"]) == TEN.replace("4\n5\n", "four\nfive\n").trim_end()
+        assert a.diff.rows[a.diff_cursor].text == "four" && a.diff.rows[a.diff_cursor].kind == .Add
+        assert git(work, ["status", "--porcelain"]) == ""
+    }
+}
+
+test "a removed line stands for the one that replaced it, and one that is only gone says so" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        write(mut a, "five", "5", "i", "FIVE")?
+        assert git(work, ["show", "HEAD:t.txt"]) == TEN.replace("5\n", "FIVE\n").trim_end()
+        commit(work, "t.txt", TEN.replace("5\n", ""), "less")?
+        a.refresh()
+        let was = state(work)
+        write(mut a, "less", "FIVE", "i", "x")?
+        assert a.failed && a.mode is .Browse && a.message == "This commit takes that line out, so there is nothing to edit"
+        assert state(work) == was
+    }
+}
+
+test "a change right beside the line in a later commit is no conflict" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        write(mut a, "ten", "4", "i", "four")?
+        write(mut a, "ten", "6", "i", "six")?
+        assert !a.failed && a.repo.operation == .None
+        assert git(work, ["show", "HEAD:t.txt"]) == TEN.replace("4\n5\n6\n", "four\nfive\nsix\n").trim_end()
+        assert git(work, ["show", "HEAD~2:t.txt"]) == TEN.replace("4\n", "four\n").replace("6\n", "six\n").trim_end()
+    }
+}
+
+/// Edits line 4 with the index and the file as given, and undoes that again. Answers what was in both
+/// in between.
+priv fn dirty(staged: str, file: str, key: str) -> (str, str, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move t) }
+    let work = work_of(t)
+    let a = tens(t.path())?
+    if staged.len() > 0 { std.sys.write_text("$work/t.txt", staged)?; let _ = git(work, ["add", "t.txt"]) }
+    if file.len() > 0 { std.sys.write_text("$work/t.txt", file)? } else if staged.len() == 0 { std.sys.Fs.remove("$work/t.txt")? }
+    a.refresh()
+    let was = state(work)
+    write(mut a, "ten", "4", key, "four")?
+    assert !a.failed
+    assert git(work, ["show", "HEAD:t.txt"]).contains("four")
+    let out = (git(work, ["show", ":t.txt"]), std.sys.Fs.read_text("$work/t.txt") ?? "deleted", a.message.clone())
+    keys(mut a, "zy")?
+    assert !a.failed && state(work) == was
+    out
+}
+
+test "uncommitted changes elsewhere in the file stay, also right beside the line, and the edit joins them" {
+    provide { std.sys.Host } {
+        let head = TEN.replace("5\n", "five\n")
+        let edited = head.replace("4\n", "four\n")
+        let (i1, f1, m1) = dirty("", head.replace("3\n", "three\n").replace("10\n", "ten\n11\n"), "i")?
+        assert i1 == edited.trim_end() && f1 == edited.replace("3\n", "three\n").replace("10\n", "ten\n11\n") && m1 == "Saved line 4 in \"ten\""
+        let (i2, f2, _) = dirty("0\n$head", "", "i")?
+        assert i2 == "0\n$edited".trim_end() && f2 == "0\n$edited"
+        let (i3, f3, _) = dirty("0\n$head", "0\n0\n${head}end\n", "i")?
+        assert i3 == "0\n$edited".trim_end() && f3 == "0\n0\n${edited}end\n"
+        let (i4, f4, _) = dirty("", "0\n$head", "o")?
+        assert i4 == head.replace("4\n", "4\nfour\n").trim_end() && f4 == "0\n${head.replace("4\n", "4\nfour\n")}"
+    }
+}
+
+test "an uncommitted change of the same line stays as it is, and so does a deleted file" {
+    provide { std.sys.Host } {
+        let head = TEN.replace("5\n", "five\n")
+        let edited = head.replace("4\n", "four\n").trim_end().clone()
+        let mine = head.replace("4\n", "mine\n")
+        let (i1, f1, m1) = dirty("", mine, "i")?
+        assert i1 == edited && f1 == mine && m1 == "Saved line 4 in \"ten\". What you haven't committed there stays"
+        let (i2, f2, _) = dirty(mine, "", "i")?
+        assert i2 == mine.trim_end() && f2 == mine
+        let (i3, f3, _) = dirty(mine, head, "i")?
+        assert i3 == mine.trim_end() && f3 == head.replace("4\n", "four\n")
+        let same = head.replace("4\n", "four\n")
+        let (i4, f4, _) = dirty("", same, "i")?
+        assert i4 == edited && f4 == same
+        let (i5, f5, _) = dirty(same, "", "i")?
+        assert i5 == edited && f5 == same
+        let (i7, f7, _) = dirty(same, head, "i")?
+        assert i7 == edited && f7 == same
+        let (i6, f6, _) = dirty("", "", "i")?
+        assert i6 == edited && f6 == "deleted"
+    }
+}
+
+test "a file that was staged as deleted or under another name keeps that" {
+    provide { std.sys.Host } {
+        let cases: Vec<(Vec<str>, str)> = [(["rm", "--quiet", "--cached", "t.txt"], "t.txt"), (["mv", "t.txt", "moved.txt"], "moved.txt")]
+        for (args, file) in cases {
+            let t = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let work = work_of(t)
+            let a = tens(t.path())?
+            let _ = git(work, args)
+            a.refresh()
+            let (was, listed) = (state(work), git(work, ["status", "--porcelain"]))
+            write(mut a, "ten", "2", "i", "two")?
+            assert !a.failed && git(work, ["status", "--porcelain"]) == listed
+            assert std.sys.Fs.read_text("$work/$file")?.contains("two") == (file == "moved.txt")
+            keys(mut a, "zy")?
+            assert state(work) == was
+        }
+    }
+}
+
+test "the first commit can be edited, and a repository that has only that one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let _ = git(t.path(), ["init", "--quiet", "-b", "main", "work"])
+        hotfoot.history_tests.settle(work)
+        commit(work, "a.txt", "one\ntwo\n", "first")?
+        let a = hotfoot.app.App.new(work)
+        a.refresh()
+        let only = state(work)
+        write(mut a, "first", "two", "i", "2")?
+        assert !a.failed && git(work, ["show", "HEAD:a.txt"]) == "one\n2" && git(work, ["rev-list", "--count", "HEAD"]) == "1"
+        keys(mut a, "zy")?
+        assert state(work) == only
+        commit(work, "b.txt", "b\n", "second")?
+        a.refresh()
+        write(mut a, "first", "one", "i", "1")?
+        assert !a.failed && git(work, ["log", "--format=%s %P"]).split("\n").len() == 2
+        assert git(work, ["show", "HEAD~1:a.txt"]) == "1\ntwo" && std.sys.Fs.read_text("$work/a.txt")? == "1\ntwo\n"
+        assert git(work, ["status", "--porcelain"]) == ""
+    }
+}
+
+test "a file that the commit renames, or that a later one renames or deletes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        let _ = git(work, ["mv", "t.txt", "u.txt"])
+        commit(work, "u.txt", TEN.replace("5\n", "five\n").replace("9\n", "nine\n"), "to u")?
+        let _ = git(work, ["mv", "u.txt", "v w.txt"])
+        commit(work, "v w.txt", TEN.replace("5\n", "five\n").replace("9\n", "nine\n").replace("7\n", "seven\n"), "to v")?
+        a.refresh()
+        write(mut a, "to u", "8", "i", "eight")?
+        assert !a.failed && git(work, ["show", "HEAD:v w.txt"]).contains("seven\neight\nnine") && git(work, ["show", "HEAD~1:u.txt"]).contains("7\neight\nnine")
+        write(mut a, "ten", "8", "i", "x")?
+        assert a.repo.operation == .Rebase
+        keys(mut a, "ma")?
+        write(mut a, "ten", "1", "i", "one")?
+        assert !a.failed && std.sys.Fs.read_text("$work/v w.txt")?.starts_with("one\n2\n") && git(work, ["status", "--porcelain"]) == ""
+        let _ = git(work, ["rm", "--quiet", "v w.txt"])
+        commit(work, "z.txt", "z\n", "without")?
+        a.refresh()
+        write(mut a, "ten", "3", "i", "three")?
+        assert !a.failed && git(work, ["show", "HEAD~1:v w.txt"]).contains("three") && git(work, ["ls-files", "v w.txt"]) == ""
+        assert git(work, ["status", "--porcelain"]) == ""
+    }
+}
+
+test "line endings, a missing last newline and other encodings stay" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = hotfoot.history_tests.start(t.path())?
+        commit(work, "w.txt", "a\r\nb\r\nc", "dos")?
+        commit(work, "x.txt", "x\n", "above")?
+        a.refresh()
+        write(mut a, "dos", "b\r", "i", "B")?
+        assert std.sys.Fs.read_text("$work/w.txt")? == "a\r\nB\r\nc" && a.diff.rows[a.diff_cursor].text == "B\r"
+        write(mut a, "dos", "c", "o", "d")?
+        assert std.sys.Fs.read_text("$work/w.txt")? == "a\r\nB\r\nc\r\nd"
+        write(mut a, "dos", "d", "i", "D")?
+        assert std.sys.Fs.read_text("$work/w.txt")? == "a\r\nB\r\nc\r\nD" && git(work, ["status", "--porcelain"]) == ""
+        std.sys.Fs.write("$work/l.txt", [0x63, 0x61, 0x66, 0xe9, 0x0a, 0x6f, 0x6b, 0x0a])?
+        let _ = git(work, ["add", "--all"])
+        let _ = git(work, ["commit", "--quiet", "-m", "latin"])
+        a.refresh()
+        write(mut a, "latin", "ok", "i", "OK")?
+        assert std.sys.Fs.read("$work/l.txt")? == [0x63, 0x61, 0x66, 0xe9, 0x0a, 0x4f, 0x4b, 0x0a]
+        let _ = git(work, ["config", "core.autocrlf", "true"])
+        commit(work, "y.txt", "1\r\n2\r\n3\r\n", "converted")?
+        std.sys.write_text("$work/y.txt", "0\r\n1\r\n2\r\n3\r\n")?
+        a.refresh()
+        write(mut a, "converted", "2", "i", "two")?
+        assert git(work, ["cat-file", "blob", "HEAD:y.txt"]) == "1\ntwo\n3" && std.sys.Fs.read_text("$work/y.txt")? == "0\r\n1\r\ntwo\r\n3\r\n"
+    }
+}
+
+test "what isn't text, main's commits, merges and commits of other branches refuse, before anything is typed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = hotfoot.history_tests.start(t.path())?
+        std.sys.Fs.write("$work/blob", [0, 1, 2, 0])?
+        commit(work, "x.txt", "x\n", "binary")?
+        a.refresh()
+        select(mut a, "binary")
+        a.diff_cursor = a.diff.rows.find_index({ r => r.text.starts_with("Binary files") }) ?? 999
+        keys(mut a, "i")?
+        assert a.mode is .Browse && a.message == "This isn't a text file, so it can't be edited here"
+        write(mut a, "first", "two", "i", "2")?
+        assert a.failed && a.message == "Only commits on this branch can be rewritten"
+        let _ = git(work, ["switch", "--quiet", "-c", "side", "main"])
+        commit(work, "side.txt", "s\n", "side")?
+        let _ = git(work, ["switch", "--quiet", "feat"])
+        let _ = git(work, ["merge", "--quiet", "--no-edit", "side"])
+        a.refresh()
+        write(mut a, "feat one", "1", "i", "2")?
+        assert a.failed && a.message.contains("There is a merge above it")
+    }
+}
+
+/// `five` changes line 5 of `ten`, which then gets another one.
+priv fn stop(mut a: hotfoot.app.App) needs { std.sys.Host } fails { std.sys.IoError } { write(mut a, "ten", "5", "i", "V")? }
+
+test "a later commit that changes the same line stops a rebase, which ends in one step to undo" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        let _ = git(work, ["branch", "at-ten", "HEAD~2"])
+        std.sys.write_text("$work/f1.txt", "in progress\n")?
+        a.refresh()
+        let was = state(work)
+        stop(mut a)?
+        assert a.repo.operation == .Rebase && a.message.starts_with("Stopped on conflicts in 1 file")
+        keys(mut a, "ma")?
+        assert state(work) == was
+        stop(mut a)?
+        std.sys.write_text("$work/t.txt", TEN.replace("5\n", "V and five\n"))?
+        a.refresh()
+        hotfoot.history_tests.press(mut a, " mc")?
+        assert a.repo.operation == .None && hotfoot.history_tests.subjects(work, "main..HEAD") == "far,five,ten,feat one"
+        assert git(work, ["show", "HEAD~2:t.txt"]) == TEN.replace("5\n", "V\n").trim_end() && git(work, ["rev-parse", "at-ten"]) == git(work, ["rev-parse", "HEAD~2"])
+        assert git(work, ["show", "HEAD:t.txt"]).contains("V and five") && git(work, ["status", "--porcelain"]) == " M f1.txt"
+        keys(mut a, "zy")?
+        assert state(work) == was
+    }
+}
+
+test "a conflict changes nothing while something is staged, or the file itself has changes" {
+    provide { std.sys.Host } {
+        for (file, staged) in [("f1.txt", true), ("t.txt", false)] {
+            let t = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let work = work_of(t)
+            let a = tens(t.path())?
+            std.sys.write_text("$work/$file", "in progress\n")?
+            if staged { let _ = git(work, ["add", "--all"]) }
+            a.refresh()
+            let was = state(work)
+            stop(mut a)?
+            assert a.failed && a.repo.operation == .None && a.message.starts_with("\"five\" changes that line too. ")
+            assert state(work) == was && a.diff.rows.find_index({ r => r.text == "V" }) is .None
+        }
+    }
+}
+
+test "a later commit that made the same change is gone, and a commit never ends up empty itself" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        let was = state(work)
+        write(mut a, "five", "five", "i", "5")?
+        assert a.failed && a.message.contains("leave nothing in \"five\"") && state(work) == was
+        write(mut a, "ten", "5", "i", "five")?
+        assert !a.failed && a.message.ends_with("Nothing was left of \"five\", so it is gone")
+        assert hotfoot.history_tests.subjects(work, "main..HEAD") == "far,ten,feat one"
+        assert a.selected() is .Some(.Commit(i)) && a.repo.commits[i].subject == "ten"
+        keys(mut a, "zy")?
+        assert state(work) == was
+    }
+}
+
+test "pushed commits are rewritten without a question, and the message says so" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = tens(t.path())?
+        let _ = git(work, ["push", "--quiet", "--set-upstream", "origin", "feat"])
+        a.refresh()
+        write(mut a, "five", "five", "i", "V")?
+        assert a.mode is .Browse && a.message == "Saved line 5 in \"five\", rewriting 2 pushed commits"
+        assert a.nudge().ends_with("z undo")
+    }
+}
+
+/// The branches low, mid and top on each other, each with a change of `t.txt`, seen from mid.
+priv fn stacked(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let _ = hotfoot.history_tests.start(root)?
+    let (work, from, text) = ("$root/work", "origin/main", TEN.clone())
+    for (branch, old, new) in [("low", "10\n", "10\n11\n"), ("mid", "7\n", "seven\n"), ("top", "5\n", "five\n")] {
+        let _ = git(work, ["switch", "--quiet", "--no-track", "-c", "$branch", "$from"])
+        text = text.replace(old, new)
+        commit(work, "t.txt", text, branch)?
+        from = branch.clone()
+    }
+    let _ = git(work, ["switch", "--quiet", "mid"])
+    let a = hotfoot.app.App.new(work)
+    a.refresh()
+    a
+}
+
+test "an edit in a stack takes the branches at and above the commit along, and undo puts all of them back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = stacked(t.path())?
+        let was = state(work)
+        write(mut a, "low", "4", "i", "four")?
+        assert !a.failed && a.message == "Saved line 4 in \"low\", and restacked top"
+        for branch in ["low", "mid", "top"] { assert git(work, ["show", "$branch:t.txt"]).contains("3\nfour\n") }
+        assert git(work, ["rev-parse", "mid~1", "top~1"]) == git(work, ["rev-parse", "low", "mid"])
+        keys(mut a, "zy")?
+        assert state(work) == was
+        write(mut a, "top", "five", "i", "V")?
+        assert a.failed && a.message.contains("That commit is in top") && state(work) == was
+        write(mut a, "low", "5", "i", "V")?
+        assert hotfoot.history_tests.question(a).contains("top needs a restack: \"top\" conflicts in t.txt")
+        keys(mut a, "n")?
+        assert git(work, ["show", "mid:t.txt"]).contains("4\nV\n6") && git(work, ["status", "--porcelain"]) == ""
+    }
+}
+
+test "a commit of a branch that another worktree has refuses" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let work = work_of(t)
+        let a = stacked(t.path())?
+        let _ = git(work, ["worktree", "add", "--quiet", "../beside", "low"])
+        a.refresh()
+        let was = state(work)
+        write(mut a, "low", "4", "i", "four")?
+        assert a.failed && a.message.contains("checked out in another worktree") && state(work) == was
+        write(mut a, "mid", "seven", "i", "VII")?
+        assert !a.failed && git(work, ["show", "top:t.txt"]).contains("VII")
+    }
+}
+
+test "a line goes in with the line ending of those around it, and leaves theirs alone" {
+    let cases: Vec<(str, u64, str, str)> = [
+        ("a\r\nb\r\nc\r\n", 1, "a", "a\r\nx\r\nb\r\nc\r\n"), ("a\r\nb\r\nc\r\n", 3, "c", "a\r\nb\r\nc\r\nx\r\n"),
+        ("a\r\nb\r\nc", 2, "b", "a\r\nb\r\nx\r\nc"), ("a\r\nb\r\nc", 3, "c", "a\r\nb\r\nc\r\nx"), ("a\nb", 2, "b", "a\nb\nx"), ("a", 1, "a", "a\nx"),
+    ]
+    for (text, n, was, after) in cases {
+        assert hotfoot.line.replace(std.bytes.of_str(text), n, was, "x", true) == .Some(std.bytes.of_str(after))
+    }
+}
+
+test "the place of a line after the changes around it" {
+    let hunks: Vec<hotfoot.line.Hunk> = [
+        hotfoot.line.Hunk { old: 2, gone: 0, new: 3, come: 2 }, hotfoot.line.Hunk { old: 5, gone: 2, new: 8, come: 1 },
+    ]
+    let at: Vec<Option<u64>> = []
+    for n in [1u64, 2, 3, 5, 6, 7] { at.push(hotfoot.line.place(hunks, n)) }
+    assert at == [.Some(1), .Some(2), .Some(5), .None, .None, .Some(8)]
+}

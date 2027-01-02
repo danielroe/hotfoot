@@ -14,7 +14,7 @@ pub fn Mode.word(m: Mode) -> str { match m { .Whole => "whole", .Most => "most" 
 
 pub struct Outcome {
     pub code: u8
-    /// The branches that moved, separated by commas.
+    /// The branches that moved, separated by commas. After an edit, a line for each thing to tell about it.
     pub out: str = ""
     pub err: str = ""
 }
@@ -35,6 +35,15 @@ pub fn on(name: str) -> str { "on:$name" }
 /// What `run` takes for a branch that has to be at `tip` in the end, wherever it is by then.
 pub fn keep(branch: str, tip: str) -> str { "keep:refs/heads/$branch=$tip" }
 
+/// What `run` takes first when the commit `hash` gets the files of `tree`, which differ in one line. It
+/// stays on its parent. Where later commits have that line, they get the change too.
+pub fn edit(hash: str, tree: str) -> str { "edit:$hash=$tree" }
+
+priv struct Edit {
+    hash: str
+    tree: str
+}
+
 priv fn read(root: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.repo.stdout_of(root, args).trim().clone() }
 
 /// Replays `words`, hashes and targets from the bottom to the top, on the commit `onto`. Commits
@@ -52,7 +61,14 @@ pub fn replay(root: str, mode: Mode, onto: str, words: Vec<str>) -> Outcome need
     let stuck: Set<str> = Set.new()
     let skip = false
     let kept: Vec<Target> = []
+    let edited: Option<Edit> = .None
+    let notes: Vec<str> = []
     for w in words {
+        if w.starts_with("edit:") {
+            let f = w[5..].clone().split("=")
+            if f.len() == 2 { edited = .Some(Edit { hash: f[0].clone(), tree: f[1].clone() }) }
+            continue
+        }
         if w.starts_with("keep:") {
             let end = w.rfind("=") ?? w.len()
             for line in places {
@@ -72,7 +88,13 @@ pub fn replay(root: str, mode: Mode, onto: str, words: Vec<str>) -> Outcome need
         }
         if !w.starts_with("refs/heads/") {
             if trouble.len() > 0 || skip { continue }
-            match put(root, w, at, signs) { .Ok(next) => at = next, .Err(why) => trouble = why }
+            match put(root, w, at, signs, edited) {
+                .Ok(next) => {
+                    if edited is .Some(e) && e.hash == w { notes.push("as $next") } else if next == at && next != w { notes.push("gone $w") }
+                    at = next
+                }
+                .Err(why) => trouble = why,
+            }
             continue
         }
         let end = w.rfind("=") ?? w.len()
@@ -99,22 +121,28 @@ pub fn replay(root: str, mode: Mode, onto: str, words: Vec<str>) -> Outcome need
         moves.push(Target { name, from, to: at.clone() })
     }
     if trouble.len() > 0 && !skip { return Outcome { code: 1, err: trouble } }
-    let done = apply(root, here, moves)
-    if done.code == 0 && apply(root, here, kept).code != 0 && said.len() == 0 { said = "a copy of a branch could not be put back" }
+    let stays: Option<hotfoot.line.Stays> = if edited is .Some(_) { .Some(hotfoot.line.Stays {}) } else { .None }
+    let done = apply(root, here, moves, mut stays)
+    if notes.len() > 0 && notes[0].starts_with("as ") {
+        if stays is .Some(s) { if s.index { notes.push("stays index") }; if s.files { notes.push("stays files") } }
+        done.out = "${done.out}\n${std.text.join(notes, "\n")}"
+    }
+    let none: Option<hotfoot.line.Stays> = .None
+    if done.code == 0 && apply(root, here, kept, mut none).code != 0 && said.len() == 0 { said = "a copy of a branch could not be put back" }
     if done.code == 0 && said.len() > 0 { Outcome { code: 1, out: done.out, err: said } } else { done }
 }
 
 priv fn short(name: str) -> str { name.strip_prefix("refs/heads/") ?? name.clone() }
 
-priv fn apply(root: str, here: str, moves: Vec<Target>) -> Outcome needs { std.sys.Process } {
+priv fn apply(root: str, here: str, moves: Vec<Target>, mut stays: Option<hotfoot.line.Stays>) -> Outcome needs { std.sys.Process, std.sys.Fs } {
     let done: Vec<Target> = []
     let names: Vec<str> = []
     // The branch that is checked out goes first, as uncommitted changes can be in its way.
     for first in [true, false] {
         for m in moves {
             if m.from == m.to || (m.name == here) != first { continue }
-            if step(root, here, m) is .Some(why) {
-                for d in done { let _ = step(root, here, Target { name: d.name.clone(), from: d.to.clone(), to: d.from.clone() }) }
+            if step(root, here, m, mut stays) is .Some(why) {
+                for d in done { let _ = step(root, here, Target { name: d.name.clone(), from: d.to.clone(), to: d.from.clone() }, mut stays) }
                 return Outcome { code: 1, err: why }
             }
             done.push(Target { name: m.name.clone(), from: m.from.clone(), to: m.to.clone() })
@@ -124,25 +152,38 @@ priv fn apply(root: str, here: str, moves: Vec<Target>) -> Outcome needs { std.s
     Outcome { code: 0, out: std.text.join(names, ", ") }
 }
 
-/// Moves one branch, and answers why that didn't work.
-priv fn step(root: str, here: str, m: Target) -> Option<str> needs { std.sys.Process } {
+/// Moves the branch that is checked out across an edit or back, without what `stays` names.
+pub fn shift(root: str, m: hotfoot.app.Move, stays: hotfoot.line.Stays) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let left: Option<hotfoot.line.Stays> = .Some(stays)
+    step(root, m.branch, Target { name: m.branch.clone(), from: m.from.clone(), to: m.to.clone() }, mut left)
+}
+
+/// Moves one branch, and answers why that didn't work. With `stays` the two commits differ in one line,
+/// which goes past uncommitted changes.
+priv fn step(root: str, here: str, m: Target, mut stays: Option<hotfoot.line.Stays>) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
     let (name, from, to) = (m.name.clone(), m.from.clone(), m.to.clone())
     if name == here {
         if read(root, ["rev-parse", "HEAD"]) != from { return .Some("${short(name)} has changed meanwhile") }
         // This is what a checkout does: staged and other changes stay, or nothing happens.
         let _ = read(root, ["update-index", "-q", "--refresh"])
-        if hotfoot.repo.attempt(root, ["read-tree", "-m", "-u", "$from", "$to"]) is .Some(_) { return .Some("Uncommitted changes are in files that this changes, so nothing was moved") }
+        if stays is .Some(s) {
+            match hotfoot.line.follow(root, from, to, s) { .Ok(left) => stays = .Some(left), .Err(why) => return .Some("$why, so nothing was moved") }
+        } else if hotfoot.repo.attempt(root, ["read-tree", "-m", "-u", "$from", "$to"]) is .Some(_) { return .Some("Uncommitted changes are in files that this changes, so nothing was moved") }
     }
     if hotfoot.repo.attempt(root, ["update-ref", "-m", "hotfoot: replay", "$name", "$to", "$from"]) is .Some(_) {
-        if name == here { let _ = hotfoot.repo.attempt(root, ["read-tree", "-m", "-u", "$to", "$from"]) }
+        if name == here {
+            if stays is .Some(s) { let _ = hotfoot.line.follow(root, to, from, s) }
+            else { let _ = hotfoot.repo.attempt(root, ["read-tree", "-m", "-u", "$to", "$from"]) }
+        }
         return .Some("${short(name)} could not be moved, so nothing was")
     }
     .None
 }
 
 /// Makes the commit `hash` again on top of `at`, and answers its new hash or why that didn't work.
-priv fn put(root: str, hash: str, at: str, signs: bool) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+priv fn put(root: str, hash: str, at: str, signs: bool, edited: Option<Edit>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
     let f = hotfoot.repo.stdout_of(root, ["show", "--no-patch", "--no-show-signature", "--format=%P%x00%T%x00%an%x00%ae%x00%aI%x00%s%x00%B", "$hash"]).splitn("\0", 7)
+    if f.len() == 7 && !f[0].contains(" ") && edited is .Some(e) && e.hash == hash { return made(root, f, f[0], e.tree, signs) }
     if f.len() != 7 || f[0].len() == 0 || f[0].contains(" ") { return .Err("${hash[0..7]} can't be moved by itself") }
     let parent = f[0].clone()
     if parent == at { return .Ok(hash.clone()) }
@@ -151,18 +192,30 @@ priv fn put(root: str, hash: str, at: str, signs: bool) -> Result<str, str> need
     let tree = f[1].clone()
     if old != new {
         let merged = read(root, ["merge-tree", "--write-tree", "--no-messages", "--name-only", "--merge-base=$parent", "$at", "$hash"]).split("\n")
-        if merged.len() > 1 { return .Err("${hotfoot.app.named(f[5])} conflicts in ${merged[1]}") }
         if merged[0].len() < 40 { return .Err("git could not apply ${hotfoot.app.named(f[5])}") }
         tree = merged[0].clone()
+        if merged.len() > 1 {
+            // For git, a change right beside the edited line conflicts too.
+            let whole: Option<str> = if edited is .Some(_) && hotfoot.line.change(root, parent, at) is .Some(c) { hotfoot.line.rebuilt(root, c, parent, hash) } else { .None }
+            let .Some(t) = whole else { return .Err("${hotfoot.app.named(f[5])} conflicts in ${merged[1]}") }
+            tree = t
+        }
         // All of its changes are there already.
         if tree == new && f[1] != old { return .Ok(at.clone()) }
     }
+    made(root, f, at, tree, signs)
+}
+
+/// Makes a commit of `tree` on `parent`, or a first one without that, that is otherwise as `f` says.
+priv fn made(root: str, f: Vec<str>, parent: str, tree: str, signs: bool) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
     let message = "${read(root, ["rev-parse", "--absolute-git-dir"])}/hotfoot-replay-${std.sys.Process.pid()}"
-    if (try std.sys.write_text(message, f[6])) is .Err(e) { return .Err("its message could not be written: ${e.kind}") }
+    // `git show` ends with a newline of its own.
+    if (try std.sys.write_text(message, f[6].strip_suffix("\n") ?? f[6].clone())) is .Err(e) { return .Err("its message could not be written: ${e.kind}") }
     defer { let _ = try std.sys.Fs.remove(message) }
     let argv: Vec<str> = ["/usr/bin/env", "GIT_AUTHOR_NAME=${f[2]}", "GIT_AUTHOR_EMAIL=${f[3]}", "GIT_AUTHOR_DATE=${f[4]}", "git", "commit-tree"]
     if signs { argv.push("-S") }
-    for w in ["-p", "$at", "-F", "$message", tree] { argv.push(w.clone()) }
+    if parent.len() > 0 { argv.push("-p"); argv.push(parent.clone()) }
+    for w in ["-F", "$message", "$tree"] { argv.push(w.clone()) }
     match try std.sys.Process.run_status(hotfoot.repo.program(root, argv)) {
         .Ok(out) => if out.stdout.trim().len() >= 40 { .Ok(out.stdout.trim().clone()) } else { .Err(if signs { "${hotfoot.app.named(f[5])} could not be signed" } else { "git could not commit ${hotfoot.app.named(f[5])}" }) },
         .Err(e) => .Err("could not run git: ${e.kind}"),

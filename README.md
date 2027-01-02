@@ -12,7 +12,7 @@ A very fast, opinionated git client for your terminal, with first-class support 
 hotfoot shows your branch as a single column, with a diff in a separate pane. You can:
 
 - Stage files, changes or single lines, and make simple changes directly in the diff.
-- Reword, reorder, fold, split and drop commits - or undo it.
+- Reword, reorder, fold, split and drop commits, or edit a line of one in its diff - or undo it.
 - See conflicts before you merge or rebase, and resolve them in the diff.
 - See unsigned commits, and resign them in place.
 - Push a whole branch or a single commit to any branch, without checking it out.
@@ -73,6 +73,7 @@ Here's an incomplete list of keyboard shortcuts. There are also context-sensitiv
 | **Changes** | |
 | <kbd>Space</kbd> | stage or unstage a file, a folder, or a change in the diff |
 | <kbd>v</kbd> <kbd>x</kbd> | in the diff, select lines or mark several changes for <kbd>Space</kbd> |
+| <kbd>i</kbd> <kbd>o</kbd> | in the diff, edit a line or add one below it, also in a commit |
 | <kbd>a</kbd> | stage or unstage everything |
 | <kbd>c</kbd> | commit what is staged, or everything if nothing is |
 | <kbd>d</kbd> | discard a file's unstaged changes |
@@ -114,6 +115,8 @@ Your editor is the first of `GIT_EDITOR`, git's `core.editor`, `VISUAL` and `EDI
 **Undo.** <kbd>z</kbd> remembers the last 50 actions in each worktree, even after a restart. You can't undo a push.
 
 **Splitting a commit.** Select the commit, go to its diff, and press <kbd>Space</kbd> on a change. It can go into a new commit before or after, or back to staged if it's the last commit.
+
+**Editing a commit.** Select the commit, go to its diff, press <kbd>i</kbd> on a line, change it, and press <kbd>Enter</kbd>. The commits above it are rebuilt on top. What you haven't committed stays as it is. If a later commit changes the same line, hotfoot stops there for you to resolve it, as in a rebase.
 
 **Conflicts.** If conflicts occur in a rebase, hotfoot will wait for you to resolve them. In the diff, <kbd>Space</kbd> takes the side at the cursor, <kbd>x</kbd> takes both, and <kbd>i</kbd> lets you edit a line. When a file is done, <kbd>Space</kbd> stages it, and <kbd>m</kbd> continues the rebase.
 

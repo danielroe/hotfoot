@@ -1,0 +1,153 @@
+/// Changing a line of a commit from its diff. The commits above it and the branches at them are made
+/// again with `hotfoot.replay`, so nothing is checked out. Only a later commit that changes the same
+/// line takes a rebase, which stops there.
+namespace hotfoot.app
+
+/// A line of a commit that is being changed.
+pub struct Edited {
+    /// The commit, and what it is called once it is made again.
+    pub hash: str
+    pub now: str = ""
+    /// Its files with the change.
+    pub tree: str
+    pub path: str
+    /// The line to go back to, and its row until the diff is read again.
+    pub line: u64
+    pub row: u64
+}
+
+/// The commit whose diff is on screen, if it is one in the list of this branch.
+pub fn App.commit_shown(a: App) -> Option<u64> { if a.selected() is .Some(.Commit(i)) { .Some(i) } else { .None } }
+
+/// Whether the commit on screen can be edited, with the reason on screen when it can't.
+pub fn App.edits_commit(mut a: App) -> bool needs { std.sys.Process } {
+    if a.busy is .Some(t) { a.complain("Wait for the ${t.name()} to finish"); return false }
+    if a.selected() is .Some(.Above(_)) { a.ask_for_commit(); return false }
+    let .Some(i) = a.commit_shown() else { a.complain("Only uncommitted changes and commits can be edited here"); return false }
+    if !a.on_branch() || a.rewritable(a.repo.commits[i].hash, 0) is .None { return false }
+    let names: Vec<str> = []
+    for (_, name) in a.along(i) { names.push(name.clone()) }
+    if a.elsewhere(names) is .Some(_) { a.complain("A branch at this commit or above it is checked out in another worktree"); return false }
+    true
+}
+
+/// Why there is nothing to edit at the cursor.
+pub fn App.no_line(a: App) -> str {
+    let row = a.diff_cursor
+    if row >= a.diff.rows.len() || a.commit_shown() is .None { return "Move to a line that is in the file" }
+    if a.diff.rows[row].kind == .Del { return "This commit takes that line out, so there is nothing to edit" }
+    let k = row
+    while k > 0 && a.diff.rows[k].kind is .Note | .Picture { k -= 1 }
+    if a.diff.rows[k].kind != .File { return "Move to a line of a file" }
+    k += 1
+    while k < a.diff.rows.len() && a.diff.rows[k].kind is .Note | .Picture {
+        if a.diff.rows[k].kind == .Picture || a.diff.rows[k].text.starts_with("Binary files") { return "This isn't a text file, so it can't be edited here" }
+        k += 1
+    }
+    "Move to a line of a file"
+}
+
+/// The other branches that move when the commit `i` is made again, by the place of their last commit.
+priv fn App.along(a: App, i: u64) -> Vec<(u64, str)> needs { std.sys.Process } {
+    let out: Vec<(u64, str)> = []
+    for line in a.read(["for-each-ref", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads"]).split("\n") {
+        let f = line.splitn(" ", 2)
+        if f.len() != 2 || f[1] == a.repo.branch || !a.in_step(f[1]) { continue }
+        if a.repo.commits.find_index({ c => c.hash == f[0] }) is .Some(k) && k <= i { out.push((k, f[1].clone())) }
+    }
+    out
+}
+
+/// Writes `text` over the line at `row` of the commit on screen, or below it.
+pub fn App.save_in_commit(mut a: App, row: u64, text: str, below: bool) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Some(i) = a.commit_shown() else { return .None }
+    if row >= a.diff.rows.len() { return .None }
+    let .Some(h) = a.diff.rows[row].hunk else { return .None }
+    let c = a.repo.commits[i].clone()
+    let (path, was, line) = (a.diff.hunks[h].path.clone(), a.diff.rows[row].text.clone(), a.diff.rows[row].new)
+    if !below && text == (was.strip_suffix("\r") ?? was) { a.say("Nothing changed"); return .None }
+    let .Some(there) = hotfoot.line.entry(a.repo.root, c.hash, path) else { a.complain("git could not find $path in ${c.short()}"); return .None }
+    if !there.mode.starts_with("100") { a.complain("$path is a link, so it can't be edited here"); return .None }
+    let .Some(old) = hotfoot.line.blob(a.repo.root, there.hash) else { a.complain("git could not read $path"); return .None }
+    let .Some(new) = hotfoot.line.replace(old, line, was, text, below) else { a.complain("That line can't be edited here, as git shows it in another form than it is stored"); return .None }
+    let tree: Option<str> = if hotfoot.line.store(a.repo.root, new) is .Some(hash) { hotfoot.line.tree_with(a.repo.root, c.hash, hotfoot.line.File { path: path.clone(), mode: there.mode.clone(), hash }) } else { .None }
+    let .Some(files) = tree else { a.complain("git could not store the change"); return .None }
+    if c.parents > 0 && files == a.read(["rev-parse", "${c.hash}^^{tree}"]) { a.complain("That would leave nothing in ${named(c.subject)}: d in the list drops it"); return .None }
+
+    let words: Vec<str> = [hotfoot.replay.edit(c.hash, files)]
+    let along = a.along(i)
+    let pushed: u64 = 0
+    let k = i + 1
+    while k > 0 {
+        k -= 1
+        words.push(a.repo.commits[k].hash.clone())
+        if a.repo.commits[k].pushed() { pushed += 1 }
+        for (at, name) in along { if at == k { words.push(hotfoot.replay.target(name, a.repo.commits[k].hash)) } }
+    }
+    words.push(hotfoot.replay.target(a.repo.branch, a.repo.head))
+    let .Some(s) = a.replay_step(.Edit, .Whole, c.hash, words) else { return .None }
+    let steps: Vec<Step> = [s]
+    if a.restack_step(false) is .Some(more) {
+        let argv = more.argv.clone()
+        if (try argv.insert(4, words[0].clone())) is .Ok(_) { steps.push(act(.Restack, argv)) }
+    }
+    a.edited = .Some(Edited { hash: c.hash.clone(), tree: files, path, line: if below { line + 1 } else { line }, row: if below { row + 1 } else { row } })
+    a.show_edit(row, text, below)
+    let rewrote = if pushed == 0 { "" } else if pushed == 1 { ", rewriting 1 pushed commit" } else { ", rewriting $pushed pushed commits" }
+    a.begin(steps, "Saved line ${if below { line + 1 } else { line }} in ${named(c.subject)}$rewrote")
+}
+
+/// Shows the change before git has made it.
+priv fn App.show_edit(mut a: App, row: u64, text: str, below: bool) {
+    let old = a.diff.rows[row].clone()
+    let new = hotfoot.diff.Row { kind: .Add, text: text.clone(), new: if below { old.new + 1 } else { old.new }, hunk: old.hunk, pair: if below { .None } else { old.pair } }
+    if below { a.diff.insert_below(row, [new]); a.diff_cursor = row + 1 } else { a.diff.rows[row] = new }
+    // So that the diff is taken for another one when it is read again, also if nothing came of this.
+    a.diff_text.push("\n")
+    a.marked.clear()
+    a.rev += 1
+}
+
+/// Takes what `hotfoot.replay` tells about an edit that it has made.
+pub fn App.heard_edit(mut a: App, said: str) {
+    let stays = hotfoot.line.Stays {}
+    for line in said.split("\n") {
+        let f = line.splitn(" ", 2)
+        if f.len() != 2 { continue }
+        if f[0] == "as" && a.edited is .Some(e) { a.edited = .Some(Edited { hash: e.hash.clone(), now: f[1].clone(), tree: e.tree.clone(), path: e.path.clone(), line: e.line, row: e.row }) }
+        if f[0] == "gone" && a.repo.commits.find_index({ c => c.hash == f[1] }) is .Some(i) { a.done = "${a.done}. Nothing was left of ${named(a.repo.commits[i].subject)}, so it is gone" }
+        if f[0] == "stays" { if f[1] == "index" { stays.index = true } else { stays.files = true } }
+    }
+    if stays.index || stays.files { a.done = "${a.done}. What you haven't committed there stays" }
+    if a.before is .Some(b) { a.before = .Some(Before { label: b.label.clone(), soft: false, branches: b.branches.clone(), line: .Some(stays) }) }
+}
+
+/// What the commit `hash` is called after an edit.
+pub fn App.called_now(a: App, hash: str) -> str { if a.edited is .Some(e) && e.hash == hash && e.now.len() > 0 { e.now.clone() } else { hash.clone() } }
+
+/// Goes back to the edited line, unless the cursor has gone elsewhere, once the diff is read again.
+pub fn App.to_edited(mut a: App) {
+    let .Some(e) = std.mem.replace(mut a.edited, .None) else { return }
+    if e.now.len() == 0 || a.diff_cursor != e.row || !(a.commit_shown() is .Some(i) && a.repo.commits[i].hash == e.now) { return }
+    for i in 0..a.diff.rows.len() {
+        let r = a.diff.rows[i]
+        if r.new == e.line && r.kind is .Add | .Context && r.hunk is .Some(h) && a.diff.hunks[h].path == e.path { a.diff_cursor = i; return }
+    }
+}
+
+/// Says why an edit changed nothing, or begins the rebase that stops where a later commit changes the
+/// same line.
+pub fn App.edit_failed(mut a: App, e: Edited, said: str) -> Effect needs { std.sys.Process, std.sys.Fs } {
+    let .Ok(end) = try said.find(" conflicts in ") else { a.complain("Nothing was changed: $said"); return .None }
+    let who = said[(said.find("\"") ?? 0)..end].clone()
+    let now = hotfoot.line.renamed(a.repo.root, [e.hash.clone(), "HEAD"], e.path) ?? e.path
+    for f in a.repo.files {
+        // The rebase puts what isn't staged aside and back, but not what is.
+        if f.area == .Staged || (f.status != '?' && (f.path == e.path || f.path == now)) {
+            a.complain("$who changes that line too. To resolve that, first commit or stash your changes, then edit it again")
+            return .None
+        }
+    }
+    let .Some(s) = a.rebase(e.hash, .Files, 0, e.tree) else { return .None }
+    a.begin([s], a.done.clone())
+}

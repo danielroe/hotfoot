@@ -99,7 +99,7 @@ pub fn App.with_restack(mut a: App, steps: Vec<Step>) -> Vec<Step> needs { std.s
             if s.task == .Restack { a.restack = .Some(s.clone()); return out }
         }
         for s in steps {
-            if s.task is .Amend | .Sign | .Pull | .Rebase | .Split | .Uncommit | .Transfer { a.restack = a.restack_step(false); break }
+            if s.task is .Amend | .Sign | .Pull | .Rebase | .Split | .Uncommit | .Transfer | .Edit { a.restack = a.restack_step(false); break }
         }
     }
     if a.restack is .Some(s) { out.push(s.clone()) }

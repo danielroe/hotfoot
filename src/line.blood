@@ -1,0 +1,295 @@
+/// Putting a changed line into other versions of the same file: later commits, the index and the
+/// worktree. `git diff` says where the line is in them, so whatever else they changed stays, also right
+/// beside it.
+namespace hotfoot.line
+
+const LARGEST: u64 = 64_000_000
+
+/// Which lines are replaced by which, as `@@ -old,gone +new,come @@` gives them.
+@derive(Copy, Eq, Show)
+pub struct Hunk {
+    pub old: u64
+    pub gone: u64
+    pub new: u64
+    pub come: u64
+}
+
+/// A file that has other contents in a newer tree, by the hashes of its blobs.
+pub struct Change {
+    pub path: str
+    pub from: str
+    pub to: str
+}
+
+/// A file as a tree has it.
+pub struct File {
+    pub path: str
+    pub mode: str
+    pub hash: str
+}
+
+/// Where the line was not as in the commit, so that what isn't committed stayed as it was.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stays {
+    pub index: bool = false
+    pub files: bool = false
+}
+
+priv fn read(root: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.repo.stdout_of(root, args).trim().clone() }
+
+// Text
+
+/// Where each line begins and ends. What follows the last newline is a line too, if only an empty one.
+priv fn lines(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    loop {
+        let to = std.bytes.find_byte(text, from, text.len(), '\n')
+        out.push((from, to))
+        if to >= text.len() { return out }
+        from = to + 1
+    }
+}
+
+/// The end of a line without its carriage return.
+priv fn bare(text: [u8], line: (u64, u64)) -> u64 { if line.1 > line.0 && text[line.1 - 1] == '\r' { line.1 - 1 } else { line.1 } }
+
+priv fn same(a: [u8], x: (u64, u64), b: [u8], y: (u64, u64)) -> bool { a[x.0..bare(a, x)] == b[y.0..bare(b, y)] }
+
+/// `text` with `gone` lines from line `at` on replaced by `come`, which end as the lines around them do.
+priv fn swap(text: [u8], at: u64, gone: u64, come: Vec<Vec<u8>>) -> Vec<u8> {
+    let all = lines(text)
+    let beside = if gone > 0 && at < all.len() { at - 1 } else if at >= 2 { at - 2 } else { 0 }
+    // The last line has no ending to go by.
+    if beside + 1 == all.len() && beside > 0 { beside -= 1 }
+    let returns = bare(text, all[beside]) < all[beside].1
+    let out = std.bytes.Bytes.with_capacity(text.len() + 256)
+    let count = all.len() - gone + come.len()
+    for k in 0..count {
+        let own = k + 1 >= at && k + 1 < at + come.len()
+        if own { out.push_bytes(come[k + 1 - at]) }
+        else {
+            let l = all[if k + 1 < at { k } else { k - come.len() + gone }]
+            out.push_bytes(text[l.0..l.1])
+        }
+        if k + 1 == count { break }
+        // A last line that is no longer the last gets an ending as well.
+        if returns && (own || (k + 1 < at && k + 1 == all.len())) { out.push_byte('\r') }
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+/// `text` with line `number` replaced by `new`, or `new` added below it. `None` when that line isn't `was`.
+pub fn replace(text: [u8], number: u64, was: str, new: str, below: bool) -> Option<Vec<u8>> {
+    let all = lines(text)
+    let old = std.bytes.of_str(was)
+    if number == 0 || number > all.len() || !same(text, all[number - 1], old, (0, old.len())) { return .None }
+    .Some(swap(text, if below { number + 1 } else { number }, if below { 0 } else { 1 }, [std.bytes.of_str(new)]))
+}
+
+/// Where line `n` is after `hunks`, or `None` when they change it.
+pub fn place(hunks: Vec<Hunk>, n: u64) -> Option<u64> {
+    let at = n
+    for h in hunks {
+        if h.gone == 0 { if h.old < n { at += h.come }; continue }
+        if h.old > n { break }
+        if n < h.old + h.gone { return .None }
+        at = at + h.come - h.gone
+    }
+    .Some(at)
+}
+
+/// `there`, a version of `old` that differs from it by `moved`, with the change that `edit` makes from
+/// `old` to `new`. `None` when `there` doesn't have the lines that it is about.
+pub fn carry(old: [u8], new: [u8], edit: Hunk, there: [u8], moved: Vec<Hunk>) -> Option<Vec<u8>> {
+    let (before, after, lying) = (lines(old), lines(new), lines(there))
+    let at: u64 = 0
+    if edit.gone == 0 {
+        // An added line goes below the one above it, or else on top of the one below.
+        if edit.old > 0 && place(moved, edit.old) is .Some(p) { at = p + 1 }
+        else if edit.old < before.len() && place(moved, edit.old + 1) is .Some(p) { at = p }
+        else { return .None }
+        if at == 0 || at > lying.len() + 1 { return .None }
+    }
+    for k in 0..edit.gone {
+        let p = place(moved, edit.old + k)?
+        if k == 0 { at = p }
+        if p != at + k || p == 0 || p > lying.len() || !same(old, before[edit.old + k - 1], there, lying[p - 1]) { return .None }
+    }
+    let come: Vec<Vec<u8>> = []
+    for k in 0..edit.come {
+        let l = after[edit.new + k - 1]
+        come.push(new[l.0..bare(new, l)].to_vec())
+    }
+    .Some(swap(there, at, edit.gone, come))
+}
+
+// Asking git
+
+/// The hunks of the diff between what `args` name, without lines around them.
+pub fn hunks(root: str, args: Vec<str>) -> Vec<Hunk> needs { std.sys.Process } {
+    let ask: Vec<str> = ["--literal-pathspecs", "--no-optional-locks", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", "--inter-hunk-context=0"]
+    for w in args { ask.push(w.clone()) }
+    let out: Vec<Hunk> = []
+    for line in hotfoot.repo.stdout_of(root, ask).split("\n") {
+        if !line.starts_with("@@ ") { continue }
+        let f = line.split(" ")
+        if f.len() < 4 { continue }
+        let (old, gone) = extent(f[1])
+        let (new, come) = extent(f[2])
+        out.push(Hunk { old, gone, new, come })
+    }
+    out
+}
+
+/// The line and the count in `-3,2` or `+3`.
+priv fn extent(s: str) -> (u64, u64) {
+    let f = s[1..].clone().split(",")
+    (std.num.parse_u64(f[0]) ?? 0, if f.len() > 1 { std.num.parse_u64(f[1]) ?? 0 } else { 1 })
+}
+
+/// What the blob `hash` holds, as it is stored.
+pub fn blob(root: str, hash: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    try {
+        let out = std.sys.run_bytes(hotfoot.repo.command(root, ["cat-file", "blob", "$hash"]), LARGEST)?
+        if out.status is .Code { code } && code == 0 && !out.truncated { .Some(out.stdout.clone()) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// A file of a commit, or `None` when it has none there.
+pub fn entry(root: str, commit: str, path: str) -> Option<File> needs { std.sys.Process } {
+    let f = hotfoot.repo.stdout_of(root, ["ls-tree", "-z", "--full-tree", "$commit", "--", "$path"]).splitn("\t", 2)[0].split(" ")
+    if f.len() == 3 && f[1] == "blob" { .Some(File { path: path.clone(), mode: f[0].clone(), hash: f[2].clone() }) } else { .None }
+}
+
+/// What `path` is called after the changes that `args` name, if they rename it.
+pub fn renamed(root: str, args: Vec<str>, path: str) -> Option<str> needs { std.sys.Process } {
+    let ask: Vec<str> = ["--no-optional-locks", "diff", "--no-ext-diff", "--find-renames", "--diff-filter=R", "--name-status", "-z"]
+    for w in args { ask.push(w.clone()) }
+    let f = hotfoot.repo.stdout_of(root, ask).split("\0")
+    let i: u64 = 0
+    while i + 2 < f.len() {
+        if f[i + 1] == path { return .Some(f[i + 2].clone()) }
+        i += 3
+    }
+    .None
+}
+
+/// The only file whose contents differ between two commits, or `None` when that isn't all.
+pub fn change(root: str, from: str, to: str) -> Option<Change> needs { std.sys.Process } {
+    let f = hotfoot.repo.stdout_of(root, ["diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", "-z", "$from", "$to"]).split("\0")
+    if f.len() != 3 { return .None }
+    let w = f[0].split(" ")
+    if w.len() == 5 && w[4] == "M" { .Some(Change { path: f[1].clone(), from: w[2].clone(), to: w[3].clone() }) } else { .None }
+}
+
+/// Stores `text` as a blob.
+pub fn store(root: str, text: Vec<u8>) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let file = scratch(root, "blob")
+    defer { let _ = try std.sys.Fs.remove(file) }
+    if (try std.sys.Fs.write(file, text)) is .Err(_) { return .None }
+    let hash = read(root, ["hash-object", "-w", "--no-filters", "--", "$file"])
+    if hash.len() >= 40 { .Some(hash) } else { .None }
+}
+
+priv fn scratch(root: str, kind: str) -> str needs { std.sys.Process } {
+    "${read(root, ["rev-parse", "--absolute-git-dir"])}/hotfoot-line-$kind-${std.sys.Process.pid()}"
+}
+
+/// The files of `commit` with `file` in place of its own one, as a tree.
+pub fn tree_with(root: str, commit: str, file: File) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let index = scratch(root, "index")
+    defer { let _ = try std.sys.Fs.remove(index) }
+    let tree = ""
+    let steps: Vec<Vec<str>> = [["read-tree", commit.clone()], ["update-index", "--cacheinfo", "${file.mode},${file.hash},${file.path}"], ["write-tree"]]
+    for args in steps {
+        let argv: Vec<str> = ["/usr/bin/env", "GIT_INDEX_FILE=$index", "git"]
+        for w in args { argv.push(w.clone()) }
+        let .Ok(out) = try std.sys.Process.run_status(hotfoot.repo.program(root, argv)) else { return .None }
+        if !(out.status is .Code { code } && code == 0) { return .None }
+        tree = out.stdout.trim().clone()
+    }
+    if tree.len() >= 40 { .Some(tree) } else { .None }
+}
+
+// Later commits
+
+/// The files of `commit` once its parent has the line that `c` changes. `None` when `commit` changes
+/// that line too, so that someone has to choose.
+pub fn rebuilt(root: str, c: Change, parent: str, commit: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let path = c.path.clone()
+    if entry(root, commit, path) is .None {
+        let .Some(now) = renamed(root, ["$parent", "$commit"], path) else { return .Some(read(root, ["rev-parse", "$commit^{tree}"])) }
+        path = now
+    }
+    let there = entry(root, commit, path)?
+    let edit = hunks(root, ["${c.from}", "${c.to}"])
+    if edit.len() != 1 { return .None }
+    let text = carry(blob(root, c.from)?, blob(root, c.to)?, edit[0], blob(root, there.hash)?, hunks(root, ["${c.from}", "${there.hash}"]))?
+    tree_with(root, commit, File { path, mode: there.mode, hash: store(root, text)? })
+}
+
+// What isn't committed
+
+/// Brings the index and the worktree from the commit `from` to `to`, which differs from it in one line.
+/// Uncommitted changes stay, in that line and elsewhere, and so does what `stays` names. Answers what
+/// stayed because it had another line there, or why nothing was done.
+pub fn follow(root: str, from: str, to: str, stays: Stays) -> Result<Stays, str> needs { std.sys.Process, std.sys.Fs } {
+    if stays.index && stays.files { return .Ok(stays) }
+    let plain: Vec<str> = ["read-tree", "-m", "-u", from.clone(), to.clone()]
+    let .Some(c) = change(root, from, to) else {
+        if hotfoot.repo.attempt(root, plain) is .Some(_) { return .Err("Uncommitted changes are in files that this changes") }
+        return .Ok(stays)
+    }
+    let path = c.path.clone()
+    let listed = index_entry(root, path)
+    if listed.len() == 0 && renamed(root, ["--cached", "$from"], path) is .Some(now) { path = now; listed = index_entry(root, path) }
+    if listed.len() > 1 { return .Err("$path has conflicts") }
+    // It is deleted in the index, and a file of that name isn't git's.
+    if listed.len() == 0 { return .Ok(Stays { index: true, files: true }) }
+    let f = listed[0].split(" ")
+    if f.len() != 4 || f[3] != "0" { return .Err("$path has conflicts") }
+    let (away, mode, staged) = (f[0] == "S", f[1].clone(), f[2].clone())
+    let file = "$root/$path"
+    let there = (try std.sys.Fs.stat(file)) is .Ok(st) && st.kind == .File
+    // git takes a file that is staged as it is in `to` for one that is done.
+    if !stays.index && !stays.files && staged != c.to && (there || away) && hotfoot.repo.attempt(root, plain) is .None { return .Ok(stays) }
+
+    let edit = hunks(root, ["${c.from}", "${c.to}"])
+    if edit.len() != 1 { return .Err("Uncommitted changes are in $path") }
+    let .Some(old) = blob(root, c.from) else { return .Err("git could not read $path") }
+    let .Some(new) = blob(root, c.to) else { return .Err("git could not read $path") }
+    let left = stays
+    let next = staged.clone()
+    if !stays.index {
+        if staged == c.from { next = c.to.clone() }
+        else if carry(old, new, edit[0], blob(root, staged) ?? [], hunks(root, ["${c.from}", "$staged"])) is .Some(text) {
+            let .Some(hash) = store(root, text) else { return .Err("git could not store $path") }
+            next = hash
+        } else { left.index = true }
+    }
+    let was: Vec<u8> = if there { std.sys.Fs.read(file) ?? [] } else { [] }
+    let now: Option<Vec<u8>> = if there && !stays.files { carry(old, new, edit[0], was, hunks(root, ["${c.from}", "--", "$path"])) } else { .None }
+    if now is .None { left.files = true }
+    if next != staged && hotfoot.repo.attempt(root, ["update-index", "--cacheinfo", "$mode,$next,$path"]) is .Some(why) { return .Err(why) }
+    if now is .Some(text) {
+        let fresh = (try std.sys.Fs.read(file)) is .Ok(again) && again == was
+        if !fresh || (try std.sys.Fs.write(file, text)) is .Err(_) {
+            let _ = hotfoot.repo.attempt(root, ["update-index", "--cacheinfo", "$mode,$staged,$path"])
+            return .Err(if fresh { "$path could not be written" } else { "$path has changed meanwhile" })
+        }
+    }
+    let _ = read(root, ["update-index", "-q", "--refresh"])
+    .Ok(left)
+}
+
+/// The lines of the index about `path`: a tag, the mode, the blob and the stage.
+priv fn index_entry(root: str, path: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for line in hotfoot.repo.stdout_of(root, ["--literal-pathspecs", "ls-files", "-t", "--stage", "-z", "--", "$path"]).split("\0") {
+        let f = line.splitn("\t", 2)
+        if f.len() == 2 && f[1] == path { out.push(f[0].clone()) }
+    }
+    out
+}

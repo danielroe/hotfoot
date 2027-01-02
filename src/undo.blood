@@ -22,6 +22,8 @@ pub struct Past {
     pub moves: Vec<Move> = []
     /// What the action committed was staged before it, so it goes back to being staged.
     pub soft: bool = false
+    /// The action changed one line, which goes back without what wasn't committed there.
+    pub line: Option<hotfoot.line.Stays> = .None
 }
 
 /// What can be undone, newest last. A file that can't be read counts as empty.
@@ -43,6 +45,8 @@ pub struct Before {
     pub editing: bool = false
     /// The ref of a branch that the action makes, or empty.
     pub made: str = ""
+    /// The action changed one line, and where that stayed as it was.
+    pub line: Option<hotfoot.line.Stays> = .None
 }
 
 priv fn branches(root: str) -> Vec<(str, str)> needs { std.sys.Process } {
@@ -61,7 +65,7 @@ pub fn App.remember(mut a: App, steps: Vec<Step>, label: str) needs { std.sys.Pr
     let moves = false
     let soft = false
     for s in steps {
-        if s.task is .Commit | .Amend | .Sign | .Pull | .Rebase | .Stack | .Split | .Uncommit | .Transfer | .Restack { moves = true }
+        if s.task is .Commit | .Amend | .Sign | .Pull | .Rebase | .Stack | .Split | .Uncommit | .Transfer | .Restack | .Edit { moves = true }
         if s.task is .Commit | .Amend | .Split | .Uncommit { soft = true }
     }
     let made = ""
@@ -100,7 +104,7 @@ pub fn App.conclude(mut a: App) needs { std.sys.Process, std.sys.Fs } {
     if a.repo.operation != .None { return }
     let .Some(was) = std.mem.replace(mut a.before, .None) else { return }
     if was.editing { was.branches = a.only_reworded(was.branches) }
-    let past = Past { label: was.label.clone(), soft: was.soft }
+    let past = Past { label: was.label.clone(), soft: was.soft, line: was.line }
     let now = branches(a.repo.root)
     for (branch, from) in was.branches {
         for (other, to) in now {
@@ -171,6 +175,11 @@ pub fn App.undo(mut a: App, last: Past) needs { std.sys.Process, std.sys.Fs, std
             }
         } else if place.len() == 0 {
             a.git(["update-ref", "-m", "hotfoot: undo", "${m.branch}", "${m.from}", "${m.to}"])
+        } else if last.line is .Some(stays) && place == a.repo.root {
+            how = "line"
+            let why = hotfoot.replay.shift(place, Move { branch: m.branch.clone(), from: m.to.clone(), to: m.from.clone() }, stays)
+            if why is .Some(text) { a.complain(text) }
+            why is .None
         } else {
             let same = tree(place, m.from) == tree(place, m.to)
             how = if same || (last.soft && place == a.repo.root) { "--soft" } else { "--keep" }
@@ -188,6 +197,8 @@ pub fn App.undo(mut a: App, last: Past) needs { std.sys.Process, std.sys.Fs, std
                     let _ = hotfoot.repo.attempt(a.repo.root, ["update-ref", "${prev.branch}", "${prev.to}", NOWHERE.clone()])
                 } else if prev_place.len() == 0 {
                     let _ = hotfoot.repo.attempt(a.repo.root, ["update-ref", "-m", "hotfoot: rollback undo", "${prev.branch}", "${prev.to}", "${prev.from}"])
+                } else if prev_how == "line" {
+                    let _ = hotfoot.replay.shift(prev_place, prev, last.line ?? hotfoot.line.Stays {})
                 } else {
                     let _ = hotfoot.repo.attempt(prev_place, ["reset", prev_how, "${prev.to}"])
                 }

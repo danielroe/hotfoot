@@ -39,7 +39,7 @@ pub fn App.nudge(a: App) -> str {
             if p.state == "OPEN" { out.push("o open #${p.number}") }
         } else if a.could_open_pull() { out.push("o open a pull request") },
         .Fetch => if s.unfetched || s.rewritten.theirs > 0 { out.push("p pull") } else if s.behind_base > 0 { out.push("u rebase onto ${s.base}") },
-        .Commit | .Amend | .Rebase | .Sign | .Split | .Uncommit | .Transfer | .Pull => {
+        .Commit | .Amend | .Rebase | .Sign | .Split | .Uncommit | .Transfer | .Edit | .Pull => {
             let own = s.commits.find_index({ c => c.ahead && !c.pushed() }) is .Some(_)
             if a.left_below().len() > 0 { out.push("s put ${std.text.join(a.left_below(), ", ")} back on top") }
             else if s.stack is .Some(_) && (a.done.starts_with("Moved ") || a.done.contains(", and restacked ")) { out.push("s push the stack") }

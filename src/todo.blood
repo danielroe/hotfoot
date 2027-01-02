@@ -2,14 +2,14 @@
 namespace hotfoot.todo
 
 @derive(Copy, Eq, Show)
-pub enum Change { Drop, Fold, Over, Into, Reword, Open, Author, Authors }
+pub enum Change { Drop, Fold, Over, Into, Reword, Open, Author, Authors, Files }
 
-const CHANGES: [Change; 8] = [.Drop, .Fold, .Over, .Into, .Reword, .Open, .Author, .Authors]
+const CHANGES: [Change; 9] = [.Drop, .Fold, .Over, .Into, .Reword, .Open, .Author, .Authors, .Files]
 
 pub fn Change.word(c: Change) -> str {
     match c {
         .Drop => "drop", .Fold => "fold", .Over => "over", .Into => "into",
-        .Reword => "reword", .Open => "open", .Author => "author", .Authors => "authors",
+        .Reword => "reword", .Open => "open", .Author => "author", .Authors => "authors", .Files => "files",
     }
 }
 
@@ -21,9 +21,10 @@ pub fn named(word: str) -> Option<Change> {
 priv fn is_pick(line: str) -> bool { line.starts_with("pick ") }
 
 /// `text` with `change` made to the commit `hash`, or `None` when the list doesn't allow it.
-/// `detail` is the file that holds a new commit message, the new author, or the commit that this one
-/// goes on top of, empty for the start of the list. `Into` puts it before the lines that move other
-/// branches to that commit, so that they have it too, and `Over` after them.
+/// `detail` is the file that holds a new commit message, the new author, the tree with the commit's new
+/// files, or the commit that this one goes on top of, empty for the start of the list. `Into` puts it
+/// before the lines that move other branches to that commit, so that they have it too, and `Over` after
+/// them.
 pub fn edit(text: str, change: Change, hash: str, detail: str) -> Option<str> {
     let lines = text.split("\n")
     let at: Option<u64> = .None
@@ -65,6 +66,7 @@ pub fn edit(text: str, change: Change, hash: str, detail: str) -> Option<str> {
             if (try lines.insert(to, line)) is .Err(_) { return .None }
         }
         .Reword => lines[i] = "${lines[i]}\nexec git commit --amend --quiet --allow-empty --file=${quote(detail)}",
+        .Files => lines[i] = "${lines[i]}\nexec git read-tree -m -u HEAD $detail && git commit --amend --quiet --no-edit --cleanup=verbatim --no-verify --allow-empty",
         .Open => lines[i] = "reword ${lines[i][5..]}",
         .Author => lines[i] = "${lines[i]}\n${set_author(detail)}",
         .Authors => for k in i..lines.len() { if is_pick(lines[k]) { lines[k] = "${lines[k]}\n${set_author(detail)}" } },
