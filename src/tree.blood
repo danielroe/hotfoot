@@ -26,14 +26,13 @@ pub fn App.is_folded(a: App, d: Dir) -> bool { a.folded.contains("${d.area}:${d.
 
 /// Lists the files of `area`, in folders unless the list is flat.
 pub fn App.arrange_files(mut a: App, area: hotfoot.repo.Area) {
-    let files: Vec<u64> = []
-    for i in 0..a.repo.files.len() { if a.repo.files[i].area == area { files.push(i) } }
+    let paths: Vec<(str, u64)> = []
+    if area == .Committed { for i in 0..a.open.files.len() { paths.push((a.open.files[i].path.clone(), i)) } }
+    else { for i in 0..a.repo.files.len() { if a.repo.files[i].area == area { paths.push((a.repo.files[i].path.clone(), i)) } } }
     if a.flat {
-        for i in files { a.add_file(i, Nest {}) }
+        for (_, i) in paths { a.add_file(i, Nest {}) }
         return
     }
-    let paths: Vec<(str, u64)> = []
-    for i in files { paths.push((a.repo.files[i].path.clone(), i)) }
     paths.sort_by { x, y => x.0.cmp(y.0) }
     a.grow(area, paths, Nest {})
 }
@@ -41,7 +40,7 @@ pub fn App.arrange_files(mut a: App, area: hotfoot.repo.Area) {
 priv fn App.add_file(mut a: App, i: u64, nest: Nest) {
     a.nests[i] = nest
     a.lines.push(.Item(a.entries.len()))
-    a.entries.push(.File(i))
+    a.entries.push(if a.is_open() { .Inside(i) } else { .File(i) })
 }
 
 /// Lists `paths`, which are sorted and share the first `nest.from` bytes.
@@ -91,7 +90,7 @@ pub fn App.flatten(mut a: App) needs { std.sys.Process, std.sys.Fs } {
     let first: Option<u64> = if a.selected() is .Some(.Dir(i)) { .Some(a.dirs[i].files[0]) } else { .None }
     a.flat = !a.flat
     a.rearrange()
-    if first is .Some(f) && a.entries.find_index({ e => e is .File(i) && i == f }) is .Some(at) { a.select(at) }
+    if first is .Some(f) && a.entries.find_index({ e => e is .File(i) | .Inside(i) && i == f }) is .Some(at) { a.select(at) }
     a.say(if a.flat { "Files in one list" } else { "Files in folders" })
 }
 

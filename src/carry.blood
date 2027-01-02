@@ -39,7 +39,8 @@ priv fn App.rungs(a: App, from: u64) -> (Vec<Rung>, u64) {
 }
 
 /// Picks up the selected commit, and moves it by so many rows at once.
-pub fn App.carry(mut a: App, by: i64) {
+pub fn App.carry(mut a: App, by: i64) needs { std.sys.Process, std.sys.Fs } {
+    if a.is_open() { a.leave_commit() }
     let hash = ""
     if a.selected() is .Some(.Above(i)) { hash = a.repo.above[i].hash.clone() }
     else if a.chosen_commit() is .Some(h) { hash = h }

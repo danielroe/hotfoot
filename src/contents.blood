@@ -28,15 +28,29 @@ pub fn App.listed_here(a: App) -> Option<u64> { if a.diff_cursor < a.diff.rows.l
 /// Whether enter does something in the list at the cursor of the diff pane.
 pub fn App.in_list(a: App) -> bool { a.listed_here() is .Some(_) || (a.diff_cursor < a.diff.rows.len() && a.diff.rows[a.diff_cursor].kind == .More) }
 
-/// Goes to the diff of the file at the cursor, or lists the files that were left out.
-pub fn App.follow_list(mut a: App) {
+/// Goes to the diff of the file at the cursor, or lists the files that were left out. A file of a diff
+/// that is too large to show is shown alone.
+pub fn App.follow_list(mut a: App) needs { std.sys.Process, std.sys.Fs } {
     let .Some(n) = a.listed_here() else { a.list_the_rest(); return }
     let files = a.diff_files()
-    if n >= files.len() { a.complain("This diff is too large to show here"); return }
+    if n >= files.len() { a.show_alone(n); return }
     a.mark = .None
     a.diff_cursor = files[n].0
     a.diff_top = files[n].0
     a.rev += 1
+}
+
+/// Selects file `n` of the list, in the commit that it is part of or in the folder.
+priv fn App.show_alone(mut a: App, n: u64) needs { std.sys.Process, std.sys.Fs } {
+    if a.selected() is .Some(.Branch(_)) { a.complain("This diff is too large to show here"); return }
+    let .Some(.Dir(d)) = a.selected() else { a.enter_commit(.Some(n)); return }
+    let path = a.diff.listing.parts[n].path.clone()
+    let at = a.entries.find_index { e => match e {
+        .Inside(i) => a.dirs[d].files.contains(i) && a.open.files[i].path == path,
+        .File(i) => a.dirs[d].files.contains(i) && a.repo.files[i].path == path,
+        _ => false,
+    } }
+    if at is .Some(i) { a.select(i) } else { a.complain("Unfold the folder that has it first") }
 }
 
 priv fn App.list_the_rest(mut a: App) {

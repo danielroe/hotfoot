@@ -79,6 +79,7 @@ Here's an incomplete list of keyboard shortcuts. There are also context-sensitiv
 | <kbd>d</kbd> | discard a file's unstaged changes |
 | <kbd>Z</kbd> | stash |
 | **Commits** | |
+| <kbd>Enter</kbd> | open it to see the diff of one file at a time, and <kbd>Esc</kbd> to go back |
 | <kbd>Space</kbd> | pick up a commit, move it with <kbd>j</kbd> <kbd>k</kbd>, and put it down with <kbd>Space</kbd> |
 | <kbd>r</kbd> <kbd>f</kbd> <kbd>d</kbd> | reword it, fold it into the one below, or drop it |
 | <kbd>A</kbd> | add what is staged to it |

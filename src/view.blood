@@ -214,6 +214,7 @@ priv fn paint_branch(mut g: terminal.Grid, r: Rect, a: hotfoot.app.App, pal: hot
     for (text, style) in facts { x = put(mut g, left, x + 1, 0, text, style) }
 
     let y: u64 = if a.titled && facts.len() == 0 { 0 } else { 1 }
+    if a.is_open() { return paint_open(mut g, r, a, y, pal) }
     for (text, style) in header_notes(s, pal) { let _ = put(mut g, r, 1, y, text, style); y += 1 }
     if y == 0 { 0 } else { y + 1 }
 }
@@ -252,6 +253,7 @@ priv fn paint_entry(mut g: terminal.Grid, r: Rect, y: u64, a: hotfoot.app.App, e
     }
     match a.entries[e] {
         .File(i) => paint_file(mut g, r, y, a.repo.files[i], a.nests[i], a.repo.icons, bg, pal),
+        .Inside(i) => paint_file(mut g, r, y, a.open.files[i], a.nests[i], a.repo.icons, bg, pal),
         .Dir(i) => {
             let d = a.dirs[i]
             let x = put(mut g, r, 1 + d.depth * 2, y, if a.is_folded(d) { "\u{25b8}" } else { "\u{25be}" }, hotfoot.theme.style(pal.muted, bg)) + 1
@@ -295,7 +297,7 @@ priv fn paint_entry(mut g: terminal.Grid, r: Rect, y: u64, a: hotfoot.app.App, e
 priv fn shine(a: hotfoot.app.App, e: u64, under: terminal.Color, pal: hotfoot.theme.Palette) -> Option<terminal.Color> {
     match a.entries[e] {
         .File(i) => landed_on(a, [i], under, pal),
-        .Dir(i) => if a.is_folded(a.dirs[i]) { landed_on(a, a.dirs[i].files, under, pal) } else { .None },
+        .Dir(i) => if a.dirs[i].area != .Committed && a.is_folded(a.dirs[i]) { landed_on(a, a.dirs[i].files, under, pal) } else { .None },
         .Pull => if a.alarm() > 0 { .Some(pal.glow(pal.red, under, 1000 - a.alarm())) } else { .None },
         _ => .None,
     }
@@ -494,7 +496,7 @@ priv fn paint_diff(mut g: terminal.Grid, r: Rect, mut a: hotfoot.app.App, active
         let _ = put(mut g, r, 2, 1, "Nothing to show", hotfoot.theme.style(pal.dim, pal.bg))
         return
     }
-    let picked: Vec<bool> = if active && a.selected() is .Some(.File(_)) | .Some(.Commit(_)) { a.picked() } else { [] }
+    let picked: Vec<bool> = if active && (a.selected() is .Some(.File(_)) || a.chosen() is .Some(.Commit(_))) { a.picked() } else { [] }
     let span = if a.mark is .Some(m) { (std.num.min<u64>(m, a.diff_cursor), std.num.max<u64>(m, a.diff_cursor)) } else { (a.diff_cursor, a.diff_cursor) }
     let y: u64 = 0
     let i = a.diff_top
@@ -875,7 +877,7 @@ pub fn hints(a: hotfoot.app.App, pane: hotfoot.app.Pane) -> str {
         return if a.marked.len() > 0 { "space take what is marked   x mark more   esc clear" } else { "space take this side   x mark both   n other side   i edit   ? help" }
     }
     if a.repo.operation != .None { return if a.clashing() == 0 { "m continue: nothing is left to resolve   ? help" } else { "m continue or abort   e editor   ? help" } }
-    let commit = a.selected() is .Some(.Commit(_))
+    let commit = a.chosen() is .Some(.Commit(_))
     if a.place_to_open(pane) is .Some(p) { return "e open ${p.path}:${p.line}   j k read on   ? help" }
     if pane == .Diff {
         let act = if commit { "space move" } else { "space stage" }
@@ -884,22 +886,29 @@ pub fn hints(a: hotfoot.app.App, pane: hotfoot.app.Pane) -> str {
         if a.in_list() { return if a.listed_here() is .Some(_) { "enter go to its diff   e editor   n next change   ? help" } else { "enter list them   n next change   ? help" } }
         if a.selected() is .Some(.Pull) { return "enter/l check log   m merge\u{2026}   o browser   tab back   ? help" }
         if commit { return "space move change to its own commit   i edit   x mark several   n next   ? help" }
+        if a.is_open() { return "n next   e editor   tab back   ? help" }
         return "space stage change   v lines   x mark   n next   i edit   e editor   ? help"
     }
+    if a.is_open() {
+        let first = if a.selected() is .Some(.Dir(_)) { "enter fold" } else { "enter read" }
+        let act = match a.chosen() { .Some(.Commit(i)) if a.repo.commits[i].ahead => "   r reword   A add staged   w more\u{2026}", .Some(.Stash(_)) => "   space pop/apply/drop", _ => "" }
+        return "esc back   $first   e editor   ` one list$act   ? help"
+    }
     match a.selected() ?? hotfoot.app.Entry.Pull {
+        .Inside(_) => "? help",
         .File(_) => if hotfoot.app.has_staged(a) { "space stage   c commit   d discard   P push   t push to\u{2026}   ? help" } else { "space stage   c commit all   d discard   P push   t push to\u{2026}   ? help" },
         .Dir(_) => "enter fold   space stage all of it   ` one list   c commit   ? help",
         .Stashes => if a.stashes_open { "enter fold   Z stash   ? help" } else { "enter list them   Z stash   ? help" },
-        .Stash(_) => "space pop/apply/drop   d drop   tab read   ? help",
-        .Commit(i) => if a.belongs(a.repo.commits[i].hash) > 0 { "A add the staged lines, last changed here   r reword   f fold   space move   w more\u{2026}   ? help" } else if a.repo.commits[i].ahead { "r reword   f fold   space move   A add staged   w more\u{2026}   z undo   ? help" } else { "tab read   f fetch   p pull   b branches and PRs   ? help" },
+        .Stash(_) => "enter open   space pop/apply/drop   d drop   tab read   ? help",
+        .Commit(i) => if a.belongs(a.repo.commits[i].hash) > 0 { "A add the staged lines, last changed here   r reword   f fold   space move   w more\u{2026}   ? help" } else if a.repo.commits[i].ahead { "enter open   r reword   f fold   space move   A add staged   w more\u{2026}   z undo   ? help" } else { "enter open   tab read   f fetch   p pull   b branches and PRs   ? help" },
         .Aboves => if a.above_folded { "enter list them   s stack   ? help" } else { "enter fold   s stack   ? help" },
-        .Above(_) => "space move   tab read   s stack   ? help",
+        .Above(_) => "enter open   space move   tab read   s stack   ? help",
         .Branch(_) => "enter switch to it   s stack   u restack   ? help",
         .Pull => "tab read   m merge\u{2026}   o browser   P push   b branches and PRs   ? help",
     }
 }
 
-const HELP: [(str, str); 50] = [
+const HELP: [(str, str); 52] = [
     ("", "Anywhere"),
     ("c", "commit what is staged, or everything"),
     ("S", "sign every unsigned commit on this branch"),
@@ -926,6 +935,8 @@ const HELP: [(str, str); 50] = [
     ("d", "discard the file's changes"),
     ("enter", "open the diff, or fold the folder"),
     ("", "Commits"),
+    ("enter", "open it: its files, and the diff of each alone"),
+    ("esc h", "in an open commit, go back to the others"),
     ("r", "reword"),
     ("f", "fold into the one under it; elsewhere, fetch"),
     ("A", "add what is staged to it, or to the last one"),

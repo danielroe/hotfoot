@@ -10,6 +10,8 @@ pub fn App.folder(a: App) -> str {
     if name == a.repo.branch || name == a.repo.branch.replace("/", "-") { "" } else { name }
 }
 
+priv fn named_file(f: hotfoot.repo.File) -> str { if f.from.len() > 0 { "${f.from} \u{2192} ${f.path}" } else { f.path.clone() } }
+
 /// What a pane shows: the branch, or the commit or file in the diff.
 pub fn App.title(a: App, pane: Pane) -> str {
     if !a.found { return if pane == .Changes { "changes" } else { "diff" } }
@@ -19,7 +21,8 @@ pub fn App.title(a: App, pane: Pane) -> str {
     } else {
         match a.selected() {
             .Some(.Commit(i)) => a.repo.commits[i].subject.clone(),
-            .Some(.File(i)) => if a.repo.files[i].from.len() > 0 { "${a.repo.files[i].from} \u{2192} ${a.repo.files[i].path}" } else { a.repo.files[i].path.clone() },
+            .Some(.File(i)) => named_file(a.repo.files[i]),
+            .Some(.Inside(i)) => named_file(a.open.files[i]),
             .Some(.Dir(i)) => a.dirs[i].path.clone(),
             .Some(.Above(i)) => a.repo.above[i].subject.clone(),
             .Some(.Aboves) => "Above this branch",
@@ -45,7 +48,7 @@ pub fn App.title(a: App, pane: Pane) -> str {
 /// How many rows at the start of the diff only say what the title does. They stay in the diff, where
 /// staging a part of it needs them.
 pub fn App.repeated(a: App, width: u64) -> u64 {
-    if !a.titled || a.diff.rows.len() < 2 || a.diff.rows[0].kind != .File || !(a.selected() is .Some(.File(_))) { return 0 }
+    if !a.titled || a.diff.rows.len() < 2 || a.diff.rows[0].kind != .File || !(a.selected() is .Some(.File(_)) | .Some(.Inside(_))) { return 0 }
     if a.title(.Diff).len() + 25 < width { 1 } else { 0 }
 }
 

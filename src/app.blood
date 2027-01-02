@@ -11,7 +11,7 @@ const ESCAPE: u32 = 27
 pub enum Pane { Changes, Diff }
 
 @derive(Copy, Eq, Show)
-pub enum Entry { File(u64), Dir(u64), Stashes, Stash(u64), Commit(u64), Aboves, Above(u64), Branch(u64), Pull }
+pub enum Entry { File(u64), Dir(u64), Inside(u64), Stashes, Stash(u64), Commit(u64), Aboves, Above(u64), Branch(u64), Pull }
 
 /// A row of the Changes pane.
 pub enum Line { Blank, Heading(str), Item(u64), Incoming(u64), Ghost(u64) }
@@ -107,6 +107,8 @@ pub struct App {
     pub dirs: Vec<Dir> = []
     pub folded: Set<str>
     pub flat: bool = false
+    /// The commit whose files are listed instead of the repository's.
+    pub open: Opened = Opened {}
     /// The stashes are listed, and not only counted.
     pub stashes_open: bool = false
     /// The commits above this branch are counted, and not listed.
@@ -298,6 +300,8 @@ priv fn identity(a: App, e: Entry) -> str {
     match e {
         .File(i) => "${a.repo.files[i].area}:${a.repo.files[i].path}",
         .Dir(i) => "dir:${a.dirs[i].area}:${a.dirs[i].path}",
+        // A file that became a link is in a commit twice, deleted and added.
+        .Inside(i) => "in:${a.open.files[i].status}:${a.open.files[i].path}",
         .Stashes => "stashes",
         .Stash(i) => "stash:${a.repo.stashes[i].ref_name}",
         .Commit(i) => a.repo.commits[i].hash.clone(),
@@ -347,6 +351,7 @@ pub fn App.refresh(mut a: App) needs { std.sys.Process, std.sys.Fs, std.sys.Cloc
     }
     a.greet(before)
     a.judge_checks()
+    if a.follow_commit(before) is .Some(at) { was = at }
     a.arrange()
     if was.len() == 0 { a.cursor = a.entries.find_index({ e => e is .File(_) | .Commit(_) }) ?? 0 }
     for i in 0..a.entries.len() {
@@ -387,6 +392,11 @@ pub fn App.arrange(mut a: App) {
     for _ in a.repo.files { a.nests.push(Nest {}) }
     a.entries.clear()
     a.lines.clear()
+    if a.is_open() {
+        for _ in a.open.files { a.nests.push(Nest {}) }
+        a.arrange_files(.Committed)
+        return
+    }
     if a.pull_request is .Some(_) && a.asked_pull == a.repo.branch {
         a.lines.push(.Heading("Pull request"))
         a.lines.push(.Item(a.entries.len()))
@@ -404,7 +414,7 @@ pub fn App.arrange(mut a: App) {
         let count: u64 = 0
         for f in a.repo.files { if f.area == area { count += 1 } }
         if count == 0 { continue }
-        let name = match area { .Conflicted => "Conflicts", .Unstaged => "Unstaged", .Staged => "Staged" }
+        let name = match area { .Conflicted => "Conflicts", .Unstaged => "Unstaged", .Staged => "Staged", .Committed => "" }
         if a.lines.len() > 0 { a.lines.push(.Blank) }
         a.lines.push(.Heading("$name $count"))
         a.arrange_files(area)
@@ -479,7 +489,7 @@ priv fn read_diff(a: App, e: Entry) -> str needs { std.sys.Process } {
 /// What to ask git for to show `e`, or nothing.
 priv fn show_args(a: App, e: Entry) -> Vec<str> {
     match e {
-        .Pull | .Stashes | .Aboves => [],
+        .Pull | .Stashes | .Aboves | .Inside(_) => [],
         .File(i) => {
             let path = a.repo.files[i].path.clone()
             match a.repo.files[i].area {
@@ -494,12 +504,14 @@ priv fn show_args(a: App, e: Entry) -> Vec<str> {
                 } else {
                     diff_args(["--", path])
                 },
+                .Committed => [],
             }
         }
         .Dir(i) => {
+            if a.dirs[i].area == .Committed { return [] }
             let paths = a.paths_in(a.dirs[i], false)
             if paths.len() == 0 { return [] }
-            let args = diff_args(match a.dirs[i].area { .Conflicted => ["HEAD", "--"], .Staged => ["--cached", "--find-renames", "--"], .Unstaged => ["--"] })
+            let args = diff_args(match a.dirs[i].area { .Conflicted => ["HEAD", "--"], .Staged => ["--cached", "--find-renames", "--"], .Unstaged | .Committed => ["--"] })
             args.append_move(paths)
             args
         }
@@ -540,7 +552,7 @@ priv fn App.load_pictures(mut a: App, e: Entry) needs { std.sys.Process, std.sys
                 _ => (":$from", ""),
             },
             .Commit(_) | .Above(_) => ("${identity(a, e)}^:$from", "${identity(a, e)}:$path"),
-            _ => continue,
+            _ => if a.is_open() && !a.open.stash { ("${a.open.hash}^:$from", "${a.open.hash}:$path") } else { continue },
         }
         let after: Vec<u8> = if new.len() > 0 { hotfoot.repo.file_at(root, new) } else { std.sys.Fs.read("$root/$path") ?? [] }
         let pair = hotfoot.picture.pair(hotfoot.repo.file_at(root, old), after)
@@ -588,8 +600,16 @@ pub fn App.show_selected(mut a: App) needs { std.sys.Process, std.sys.Fs } {
         }
         return
     }
-    let text = if (try a.seen.get(id)) is .Ok(known) { known.clone() } else { read_diff(a, e) }
+    let text = if a.text_inside(e) is .Some(part) { part } else if (try a.seen.get(id)) is .Ok(known) { known.clone() } else { read_diff(a, e) }
     a.show_text(e, text)
+}
+
+/// Who wrote a commit and why, and its diff, from what git said about it.
+priv fn apart(said: str) -> (str, str) {
+    let end = said.find("\0") ?? said.len()
+    let from = std.num.min<u64>(end + 1, said.len())
+    while from < said.len() && said.byte(from) == '\n' { from += 1 }
+    (said[0..end].clone(), said[from..].clone())
 }
 
 /// Shows `said`, which is what git answered to `show_args`.
@@ -600,16 +620,8 @@ priv fn App.show_text(mut a: App, e: Entry, said: str) needs { std.sys.Process, 
     a.loading = false
     a.shown = id.clone()
     a.visit()
-    let text = said.clone()
-    let about = ""
-    if e is .Commit(_) | .Above(_) {
-        a.keep_seen(id, said)
-        let end = said.find("\0") ?? said.len()
-        about = said[0..end].clone()
-        let from = std.num.min<u64>(end + 1, said.len())
-        while from < said.len() && said.byte(from) == '\n' { from += 1 }
-        text = said[from..].clone()
-    }
+    let (about, text) = if e is .Commit(_) | .Above(_) { apart(said) } else { ("", said.clone()) }
+    if e is .Commit(_) | .Above(_) { a.keep_seen(id, said) }
     let parts = about.splitn("\n", 4)
     let message = if parts.len() == 4 { parts[3].trim().clone() } else { "" }
     let end = message.find("\n") ?? message.len()
@@ -623,13 +635,14 @@ priv fn App.show_text(mut a: App, e: Entry, said: str) needs { std.sys.Process, 
     a.set_diff(text)
     a.diff_stamp = a.entry_stamp(e)
     if a.diff.rows.len() > 0 { a.load_pictures(e) }
+    if text.len() > LARGEST_DIFF && !(e is .File(_) | .Inside(_)) { a.diff.rows = hotfoot.diff.note("This diff is too large to show at once.${if e is .Branch(_) { "" } else { " Press enter on a file to see it alone." }}") }
     let list = a.list_files(e)
     if list.len() > 0 && !(e is .Commit(_) | .Above(_)) { a.diff.prepend(std.mem.replace(mut list, [])) }
     if e is .File(i) && a.repo.files[i].area == .Conflicted {
         a.show_clashes(i)
         if a.diff.rows.len() == 0 { a.diff.rows = hotfoot.diff.note("Resolved. It is the same as in the last commit now.") }
     }
-    if !same && e is .File(_) { a.diff_cursor = a.diff.near(0) }
+    if !same && e is .File(_) | .Inside(_) { a.diff_cursor = a.diff.near(0) }
     if e is .Aboves { a.diff.rows = hotfoot.diff.note(a.above_list()) }
     if e is .Stashes { a.diff.rows = hotfoot.diff.note(a.stash_list()) }
     if e is .Dir(_) && text.len() == 0 { a.diff.rows = hotfoot.diff.note("Every file in this folder is new") }
@@ -719,6 +732,7 @@ pub fn App.trim_cache(mut a: App) {
     a.placed.clear()
     a.diff = hotfoot.diff.Diff {}
     a.diff_text = ""
+    a.open.text = ""
     a.shown = ""
     a.about = ""
 }
@@ -813,7 +827,10 @@ priv fn App.wants_poll(mut a: App) -> Effect {
 
 /// What the background task `task` has to run, if there is anything left to find out.
 pub fn App.wants(mut a: App, task: Task) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    if task == .Show { return a.wants_diff() }
+    if task == .Show {
+        if a.loading && a.selected() is .Some(e) && show_args(a, e).len() == 0 { a.show_selected() }
+        return a.wants_diff()
+    }
     if task == .Past { return if a.found { a.wants_more() } else { .None } }
     if task == .Popup { return a.wants_popup() }
     if task == .Poll { return a.wants_poll() }
@@ -880,7 +897,7 @@ pub fn App.finished(mut a: App, task: Task, ok: bool, stdout: str, stderr: str) 
             return .None
         }
         let .Some(e) = a.selected() else { return .None }
-        if e is .File(_) | .Dir(_) {
+        if e is .File(_) | .Dir(_) && !a.is_open() {
             let stamp = a.entry_stamp(e)
             if stamp.len() == 0 || stamp != a.diff_stamp {
                 a.shown = ""
@@ -1162,7 +1179,7 @@ pub fn App.key(mut a: App, pane: Pane, code: u32, mods: u8) -> Effect
         'q' => return .Quit,
         '?' => { a.help_top = 0; a.mode = .Help }
         'R' => return a.read_all(),
-        'r' => if a.selected() is .Some(.Commit(_)) { a.ask_reword() } else if a.selected() is .Some(.Above(_)) { a.ask_for_commit() } else { a.say("r rewords the selected commit, and R fetches") },
+        'r' => if a.chosen() is .Some(.Commit(_)) { a.ask_reword() } else if a.chosen() is .Some(.Above(_)) { a.ask_for_commit() } else { a.say("r rewords the selected commit, and R fetches") },
         // A commit of main can't be folded, and that is where one looks for new ones.
         'f' => if a.own_commit() is .Some(i) { return a.fold_commit(i) } else { return a.read_all() },
         '/' => a.ask_search(pane),
@@ -1181,7 +1198,7 @@ pub fn App.key(mut a: App, pane: Pane, code: u32, mods: u8) -> Effect
         'S' => return a.ask_sign(),
         'U' => return a.ask_uncommit(),
         'z' => a.ask_undo(),
-        'a' => a.stage_all(),
+        'a' => if a.is_open() { a.complain("This is committed already: press h to go back to your own changes") } else { a.stage_all() },
         'e' => return a.open(pane),
         'J' => a.scroll_diff(SCROLL),
         'K' => a.scroll_diff(-SCROLL),
@@ -1196,6 +1213,7 @@ priv fn App.page(mut a: App, pane: Pane, by: i64) needs { std.sys.Process, std.s
 }
 
 priv fn App.changes_key(mut a: App, code: u32) -> Effect needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if a.is_open() && a.inside_key(code) { return .None }
     match code {
         'j' => a.move_by(1),
         'k' => a.move_by(-1),
@@ -1206,6 +1224,7 @@ priv fn App.changes_key(mut a: App, code: u32) -> Effect needs { std.sys.Process
             .Some(.Dir(i)) => a.fold(i),
             .Some(.Stashes) => a.fold_stashes(),
             .Some(.Aboves) => a.fold_above(),
+            .Some(.Commit(_)) | .Some(.Above(_)) | .Some(.Stash(_)) => a.enter_commit(.None),
             _ => return .Focus(.Diff),
         },
         '`' => a.flatten(),
@@ -1254,7 +1273,7 @@ priv fn App.diff_key(mut a: App, code: u32) -> Effect needs { std.sys.Process, s
             else { return .Focus(.Changes) },
         'h' => return .Focus(.Changes),
         'l' => if a.selected() is .Some(.Pull) { return a.open_check_log() },
-        ' ' => if a.selected() is .Some(.Commit(_)) { a.ask_split() } else if a.selected() is .Some(.Above(_)) { a.ask_for_commit() } else { a.toggle_lines() },
+        ' ' => if a.chosen() is .Some(.Commit(_)) { a.ask_split() } else if a.chosen() is .Some(.Above(_)) { a.ask_for_commit() } else { a.toggle_lines() },
         'i' => a.edit_line(false),
         ENTER => if a.in_list() { a.follow_list() } else if a.selected() is .Some(.Pull) { return a.open_check_log() } else { a.edit_line(false) },
         'o' => if a.selected() is .Some(.Pull) { return a.browse_check_or_pull() } else { a.edit_line(true) },
@@ -1499,22 +1518,29 @@ priv fn App.confirmed(mut a: App, move q: Question) -> Effect needs { std.sys.Pr
 // Editing
 
 /// The file and line to open for what is selected in `pane`.
-priv fn App.open(mut a: App, pane: Pane) -> Effect {
+priv fn App.open(mut a: App, pane: Pane) -> Effect needs { std.sys.Fs } {
     if a.place_to_open(pane) is .Some(p) { return .Open { path: p.path, line: p.line } }
     if a.selected() is .Some(.File(i)) && a.diff.hunks.len() == 0 {
         return .Open { path: a.repo.files[i].path.clone(), line: 1 }
     }
+    if a.selected() is .Some(.Inside(i)) && a.diff.hunks.len() == 0 { return a.open_past(a.open.files[i].path, 1) }
     let row = a.diff_cursor
     if pane == .Changes {
         row = a.diff.rows.find_index({ r => r.kind == .Hunk }) ?? 0
     }
     if row >= a.diff.rows.len() { return .None }
     if pane == .Diff && a.listed_here() is .Some(n) {
-        let .Some(first) = a.first_line_of(n) else { return .Open { path: a.diff.listing.parts[n].path.clone(), line: 1 } }
+        let .Some(first) = a.first_line_of(n) else { return a.open_past(a.diff.listing.parts[n].path, 1) }
         row = first
     }
     let .Some(h) = a.diff.rows[row].hunk else { a.complain("Move to a line first"); return .None }
-    .Open { path: a.diff.hunks[h].path.clone(), line: line_at(a.diff, row) }
+    a.open_past(a.diff.hunks[h].path, line_at(a.diff, row))
+}
+
+/// Opens a file of the diff, unless that is of a commit and the file has gone since.
+priv fn App.open_past(mut a: App, path: str, line: u64) -> Effect needs { std.sys.Fs } {
+    if a.chosen() is .Some(.Commit(_)) | .Some(.Above(_)) | .Some(.Stash(_)) && !(std.sys.Fs.exists("${a.repo.root}/$path") ?? true) { a.complain("$path is no longer there"); return .None }
+    .Open { path: path.clone(), line }
 }
 
 /// The line in the new file for `row`. A removed line has none, so it takes the nearest one in its

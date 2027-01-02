@@ -6,7 +6,7 @@ const NEAR: u64 = 40
 pub fn App.wants_more(mut a: App) -> Effect {
     let n = a.repo.commits.len()
     // Fewer than were asked for means that this is all there is.
-    if n == 0 || n < a.depth || a.cursor + NEAR < a.entries.len() { return .None }
+    if a.is_open() || n == 0 || n < a.depth || a.cursor + NEAR < a.entries.len() { return .None }
     a.past_of = a.repo.commits[0].hash.clone()
     .Run { task: .Past, argv: ["git", "rev-list", "--header", "-n", "${hotfoot.repo.MORE}", "--skip=$n", "HEAD"] }
 }

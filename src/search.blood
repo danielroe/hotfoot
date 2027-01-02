@@ -49,6 +49,7 @@ pub fn App.leave_search(mut a: App) needs { std.sys.Process, std.sys.Fs } {
 priv fn App.haystack(a: App, e: Entry) -> str {
     match e {
         .File(i) => "${a.repo.files[i].path} ${a.repo.files[i].from}",
+        .Inside(i) => "${a.open.files[i].path} ${a.open.files[i].from}",
         .Dir(i) => a.dirs[i].path.clone(),
         .Commit(i) => "${a.repo.commits[i].hash} ${a.repo.commits[i].author} ${a.repo.commits[i].subject}",
         .Aboves => if a.above_folded { "above ${a.above_list()}" } else { "above" },

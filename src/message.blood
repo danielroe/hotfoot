@@ -1,10 +1,10 @@
 /// Changing what a commit says and who wrote it, without changing its files.
 namespace hotfoot.app
 
-/// The selected commit, when it can be rewritten.
+/// The selected or open commit, when it can be rewritten.
 pub fn App.chosen_commit(mut a: App) -> Option<str> {
     if !a.on_branch() { return .None }
-    let .Some(.Commit(i)) = a.selected() else { a.ask_for_commit(); return .None }
+    let .Some(.Commit(i)) = a.chosen() else { a.ask_for_commit(); return .None }
     let hash = a.repo.commits[i].hash.clone()
     if a.rewritable(hash, 0) is .None { .None } else { .Some(hash) }
 }

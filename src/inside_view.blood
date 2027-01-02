@@ -1,0 +1,20 @@
+/// Draws the heading of an open commit.
+namespace hotfoot.view
+
+/// The subject of the open commit, and its hash and size, from row `y`. Answers the row after them.
+priv fn paint_open(mut g: terminal.Grid, r: Rect, a: hotfoot.app.App, y: u64, pal: hotfoot.theme.Palette) -> u64 {
+    let bg = pal.bg
+    let s = a.open.subject
+    let from = kind_end(s)
+    let _ = put(mut g, r, 1, y, "\u{2039}", hotfoot.theme.bold(pal.pink, bg))
+    let x = put(mut g, r, 3, y, s[0..from], hotfoot.theme.bold(pal.muted, bg))
+    let _ = put(mut g, r, x, y, s[from..], hotfoot.theme.bold(pal.bright, bg))
+    let (added, removed) = a.open.tally()
+    let n = a.open.files.len()
+    let name = if a.chosen() is .Some(.Stash(i)) { a.repo.stashes[i].ref_name.clone() } else { a.open.hash[0..std.num.min<u64>(7, a.open.hash.len())].clone() }
+    let x = put(mut g, r, 3, y + 1, name, hotfoot.theme.style(pal.dim, bg))
+    let x = put(mut g, r, x + 2, y + 1, if n == 1 { "1 file" } else { "$n files" }, hotfoot.theme.style(pal.muted, bg))
+    if added > 0 { x = put(mut g, r, x + 2, y + 1, "+$added", hotfoot.theme.style(pal.green, bg)) }
+    if removed > 0 { let _ = put(mut g, r, x + if added > 0 { 1u64 } else { 2u64 }, y + 1, "-$removed", hotfoot.theme.style(pal.red, bg)) }
+    y + 3
+}

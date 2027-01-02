@@ -7,7 +7,7 @@ namespace hotfoot.app
 /// Asks what to do with the picked changes of the commit in the diff.
 pub fn App.ask_split(mut a: App) {
     if !a.on_branch() { return }
-    let .Some(.Commit(i)) = a.selected() else { return }
+    let .Some(.Commit(i)) = a.chosen() else { return }
     let rows = a.picked()
     if !a.has_change(rows) { a.complain("Move to a changed line: n goes to the next one"); return }
     let c = a.repo.commits[i].clone()
@@ -144,7 +144,7 @@ pub fn App.same_commit(mut a: App, tree: str, parents: Vec<str>, like: str) -> O
 /// Asks to take back the selected commit and those above it, or else the last one.
 pub fn App.ask_uncommit(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
     if !a.on_branch() { return .None }
-    let i: u64 = if a.selected() is .Some(.Commit(k)) { k } else { 0 }
+    let i: u64 = if a.chosen() is .Some(.Commit(k)) { k } else { 0 }
     if i >= a.repo.commits.len() { a.complain("There is no commit to take back"); return .None }
     let c = a.repo.commits[i].clone()
     if a.rewritable(c.hash, 0) is .None { return .None }

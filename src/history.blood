@@ -142,8 +142,8 @@ pub fn App.push(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
 /// Chooses another branch to push to: the selected commit, or else the whole branch.
 pub fn App.ask_target(mut a: App) needs { std.sys.Process } {
     if a.repo.operation != .None { a.complain("Finish the ${a.repo.operation} first: press m"); return }
-    if a.selected() is .Some(.Above(_)) { a.ask_for_commit(); return }
-    if a.selected() is .Some(.Commit(i)) {
+    if a.chosen() is .Some(.Above(_)) { a.ask_for_commit(); return }
+    if a.chosen() is .Some(.Commit(i)) {
         let hash = a.repo.commits[i].hash.clone()
         a.mode = .Menu {
             title: "Push ${a.repo.commits[i].short()} ${a.repo.commits[i].subject}",
@@ -306,7 +306,7 @@ pub fn App.rewritable(mut a: App, hash: str, under: u64) -> Option<u64> {
 
 pub fn App.ask_rewrite(mut a: App) {
     if !a.on_branch() { return }
-    let .Some(.Commit(i)) = a.selected() else { a.ask_for_commit(); return }
+    let .Some(.Commit(i)) = a.chosen() else { a.ask_for_commit(); return }
     let c = a.repo.commits[i].clone()
     if a.rewritable(c.hash, 0) is .None { return }
     let choices: Vec<hotfoot.pick.Choice> = [
@@ -322,7 +322,7 @@ pub fn App.ask_rewrite(mut a: App) {
 
 pub fn App.ask_drop(mut a: App) needs { std.sys.Process } {
     if !a.on_branch() { return }
-    let .Some(.Commit(i)) = a.selected() else { return }
+    let .Some(.Commit(i)) = a.chosen() else { return }
     let hash = a.repo.commits[i].hash.clone()
     if a.rewritable(hash, 0) is .None { return }
     let .Some(s) = a.rebase(hash, .Drop, 0, "") else { return }

@@ -16,13 +16,13 @@ pub struct Edited {
     pub row: u64
 }
 
-/// The commit whose diff is on screen, if it is one in the list of this branch.
-pub fn App.commit_shown(a: App) -> Option<u64> { if a.selected() is .Some(.Commit(i)) { .Some(i) } else { .None } }
+/// The commit whose diff is on screen, or that of one of its files, if it is in the list of this branch.
+pub fn App.commit_shown(a: App) -> Option<u64> { if a.chosen() is .Some(.Commit(i)) { .Some(i) } else { .None } }
 
 /// Whether the commit on screen can be edited, with the reason on screen when it can't.
 pub fn App.edits_commit(mut a: App) -> bool needs { std.sys.Process } {
     if a.busy is .Some(t) { a.complain("Wait for the ${t.name()} to finish"); return false }
-    if a.selected() is .Some(.Above(_)) { a.ask_for_commit(); return false }
+    if a.chosen() is .Some(.Above(_)) { a.ask_for_commit(); return false }
     let .Some(i) = a.commit_shown() else { a.complain("Only uncommitted changes and commits can be edited here"); return false }
     if !a.on_branch() || a.rewritable(a.repo.commits[i].hash, 0) is .None { return false }
     let names: Vec<str> = []

@@ -1,0 +1,187 @@
+/// A commit or stash that is open: the list has its files instead of the repository's, and the diff
+/// pane shows one of them at a time.
+namespace hotfoot.app
+
+/// What the list was like before, to go back to.
+pub struct Outside {
+    folded: Set<str>
+    search: Search
+    top: u64
+}
+
+pub struct Opened {
+    /// Empty when nothing is open.
+    pub hash: str = ""
+    pub stash: bool = false
+    pub subject: str = ""
+    author: str = ""
+    time: u64 = 0
+    /// The other commits that were listed when it was last found, by author, time and subject.
+    others: Vec<str> = []
+    pub files: Vec<hotfoot.repo.File> = []
+    parts: Vec<hotfoot.diff.Part> = []
+    /// Its whole diff, or empty once an idle app was trimmed.
+    text: str = ""
+    outside: Option<Outside> = .None
+}
+
+/// The lines added and removed in all of it.
+pub fn Opened.tally(o: Opened) -> (u64, u64) {
+    let (added, removed) = (0u64, 0u64)
+    for p in o.parts { added += p.added; removed += p.removed }
+    (added, removed)
+}
+
+pub fn App.is_open(a: App) -> bool { a.open.hash.len() > 0 }
+
+/// What the keys for a commit act on: what is selected, or the commit that is open around it.
+pub fn App.chosen(a: App) -> Option<Entry> {
+    if !a.is_open() { return a.selected() }
+    if a.repo.stashes.find_index({ s => s.hash == a.open.hash }) is .Some(i) { return .Some(.Stash(i)) }
+    let i = a.chain_at(a.open.hash)?
+    .Some(a.entry_at(i))
+}
+
+/// Opens the selected commit or stash, at file `n` of its diff or else at the first in the tree.
+pub fn App.enter_commit(mut a: App, n: Option<u64>) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(e) = a.selected() else { return }
+    let o = Opened {}
+    if a.commit_of(e) is .Some(c) { o.hash = c.hash.clone(); o.subject = c.subject.clone(); o.author = c.author.clone(); o.time = c.time }
+    else if e is .Stash(i) { o.hash = a.repo.stashes[i].hash.clone(); o.subject = a.repo.stashes[i].subject.clone(); o.stash = true }
+    else { return }
+    a.read_open(mut o, e)
+    if o.files.len() == 0 { a.say(if o.stash { "This stash changes no files" } else { "This commit changes no files" }); return }
+    o.others = a.keys_but(o.hash)
+    o.outside = .Some(Outside { folded: std.mem.replace(mut a.folded, Set.new()), search: std.mem.replace(mut a.search, Search {}), top: a.top })
+    a.open = o
+    a.top = 0
+    a.arrange()
+    a.select(a.entries.find_index({ x => if n is .Some(k) { x == Entry.Inside(k) } else { x is .Inside(_) } }) ?? 0)
+}
+
+/// Goes back to the list, with the cursor on the commit that was open.
+pub fn App.leave_commit(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    let at = a.chosen()
+    a.close_commit()
+    a.arrange()
+    a.select(a.entries.find_index({ e => at == .Some(e) }) ?? 0)
+}
+
+priv fn App.close_commit(mut a: App) {
+    let was = std.mem.replace(mut a.open, Opened {})
+    if was.outside is .Some(o) {
+        a.folded = o.folded.clone()
+        a.search = o.search.clone()
+        a.top = o.top
+    }
+}
+
+/// Fills in the files of `e` from its diff, which is on screen or was read before in most cases.
+priv fn App.read_open(a: App, mut o: Opened, e: Entry) needs { std.sys.Process } {
+    let id = identity(a, e)
+    o.text = if (try a.seen.get(id)) is .Ok(known) { apart(known).1 }
+        else if o.stash { if a.shown == id && !a.holding && !a.loading { a.diff_text.clone() } else { read_diff(a, e) } }
+        else { apart(read_diff(a, e)).1 }
+    o.parts = hotfoot.diff.outline(o.text)
+    o.files.clear()
+    for p in o.parts { o.files.push(hotfoot.repo.File { path: p.path.clone(), from: p.from.clone(), status: p.status, area: .Committed }) }
+}
+
+/// The diff of a file or folder of the open commit, or `None` for anything else.
+pub fn App.text_inside(a: App, e: Entry) -> Option<str> {
+    let files: Vec<u64> = match e {
+        .Inside(i) => [i],
+        .Dir(i) if a.dirs[i].area == .Committed => a.dirs[i].files.clone(),
+        _ => return .None,
+    }
+    let out = ""
+    if a.open.text.len() > 0 { for i in files { out.push(a.open.text[a.open.parts[i].start..a.open.parts[i].end]) } }
+    .Some(out)
+}
+
+// Following a commit that was rewritten
+
+priv fn key_of(author: str, time: u64, subject: str) -> str { "$author\0$time\0$subject" }
+
+priv fn App.keys_but(a: App, hash: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..a.height() + a.repo.commits.len() {
+        let c = a.chain(i)
+        if c.hash != hash { out.push(key_of(c.author, c.time, c.subject)) }
+    }
+    out
+}
+
+/// What the open commit has become: the one commit with its author, date and subject, or else a new
+/// one that has two of these. Rewriting a commit keeps its date. `None` when there are several.
+priv fn App.successor(a: App) -> Option<u64> {
+    let o = a.open
+    let same: Vec<u64> = []
+    let reworded: Vec<u64> = []
+    let given: Vec<u64> = []
+    for i in 0..a.height() + a.repo.commits.len() {
+        let c = a.chain(i)
+        if c.time != o.time { continue }
+        let (author, subject) = (c.author == o.author, c.subject == o.subject)
+        if author && subject { same.push(i); continue }
+        if !(author || subject) || o.others.contains(key_of(c.author, c.time, c.subject)) { continue }
+        if author { reworded.push(i) } else { given.push(i) }
+    }
+    for found in [same, reworded, given] { if found.len() > 0 { return if found.len() == 1 { .Some(found[0]) } else { .None } } }
+    .None
+}
+
+/// Finds the open commit in what was just read, `was` being what was known before. Closes it when it
+/// is gone, when another branch is checked out or when there are conflicts to resolve, and then answers
+/// which entry to select.
+pub fn App.follow_commit(mut a: App, was: hotfoot.repo.Snapshot) -> Option<str> needs { std.sys.Process } {
+    if !a.is_open() { return .None }
+    let clash = clashes_in(a.repo) && !clashes_in(was)
+    let elsewhere = clash || was.branch != a.repo.branch
+    if a.chosen() is .Some(e) {
+        if elsewhere { a.close_commit(); return .Some(identity(a, e)) }
+        if a.open.text.len() == 0 { a.reopen(e) }
+        a.open.others = a.keys_but(a.open.hash)
+        return .None
+    }
+    // Halfway through a rebase the commit can be missing and come back.
+    if a.repo.operation != .None && !clash { return .None }
+    let next: Option<u64> = if a.open.stash || elsewhere { .None } else if a.chain_at(a.called_now(a.open.hash)) is .Some(i) { .Some(i) } else { a.successor() }
+    if next is .Some(i) {
+        let c = a.chain(i)
+        a.open.hash = c.hash.clone()
+        a.open.subject = c.subject.clone()
+        a.open.author = c.author.clone()
+        a.open.others = a.keys_but(c.hash)
+        a.reopen(a.entry_at(i))
+        if a.open.files.len() > 0 { return .None }
+        a.close_commit()
+        return .Some(c.hash)
+    }
+    let near = if was.commits.find_index({ c => c.hash == a.open.hash }) is .Some(i) && a.repo.commits.len() > 0 { a.repo.commits[std.num.min<u64>(i, a.repo.commits.len() - 1)].hash.clone() } else { "" }
+    a.say(if a.open.stash { "The stash that was open is gone" } else { "The commit that was open is gone" })
+    a.close_commit()
+    .Some(near)
+}
+
+priv fn App.reopen(mut a: App, e: Entry) needs { std.sys.Process } {
+    let o = std.mem.replace(mut a.open, Opened {})
+    a.read_open(mut o, e)
+    a.open = o
+}
+
+priv fn clashes_in(s: hotfoot.repo.Snapshot) -> bool { s.files.find_index({ f => f.area == .Conflicted }) is .Some(_) }
+
+// Keys
+
+/// Handles a key that means something else in the list of an open commit. False for the others.
+pub fn App.inside_key(mut a: App, code: u32) -> bool needs { std.sys.Process, std.sys.Fs } {
+    match code {
+        ESCAPE => if a.sought(.Changes).len() > 0 { a.search = Search {} } else { a.leave_commit() },
+        'h' => a.leave_commit(),
+        ' ' => if a.chosen() is .Some(.Stash(i)) { a.ask_stash_menu(i) } else { a.complain(if a.own_commit() is .Some(_) { "This is committed already: go to the diff to move changes out of the commit" } else { "This is committed already" }) },
+        'd' => a.complain(if a.open.stash { "d drops the whole stash: press h to go back to it first" } else { "d drops the whole commit: press h to go back to it first" }),
+        _ => return false,
+    }
+    true
+}

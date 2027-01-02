@@ -96,6 +96,9 @@ test "a changed image shows both versions in the diff, and makes way for a menu"
         assert a.pictures.len() == 1 && a.pictures[0].old is .None
         a.diff_cursor = a.diff.rows.find_index({ r => r.text == "n" }) ?? 0
         assert a.has_change(a.picked())
+        hotfoot.history_tests.press(mut a, "\n")?
+        assert a.is_open() && a.pictures.len() == 1 && a.pictures[0].old is .None
+        assert a.pictures[0].new is .Some(p) && p.file_w == 30
     }
 }
 

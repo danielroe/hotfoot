@@ -1,0 +1,459 @@
+/// Opening a commit to see its files, and what happens to it meanwhile.
+namespace hotfoot.inside_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn press(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } { hotfoot.history_tests.press(mut a, keys)? }
+
+priv fn in_diff(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    for i in 0..keys.len() {
+        let e = a.key(.Diff, if keys.byte(i) == '\n' { terminal.KEY_ENTER } else { keys.byte(i).to_u32() }, 0)
+        hotfoot.history_tests.drive(mut a, move e)?
+    }
+}
+
+priv fn escape(mut a: hotfoot.app.App) needs { std.sys.Host } { let _ = a.key(.Changes, terminal.KEY_ESCAPE, 0) }
+
+/// The rows of a pane that is 80 columns wide.
+priv fn seen(mut a: hotfoot.app.App, pane: hotfoot.app.Pane) -> Vec<str> {
+    let g = terminal.new_grid(80, 30)
+    hotfoot.view.paint_pane(mut g, mut a, pane, true)
+    let out: Vec<str> = []
+    for y in 0..30u64 {
+        let line = ""
+        for x in 0..80u64 { line.push(terminal.cell_text(g, x, y)) }
+        out.push(line.trim_end().clone())
+    }
+    out
+}
+
+/// What is selected: a file of the open commit, a folder, or a commit by its subject.
+priv fn on(a: hotfoot.app.App) -> str {
+    match a.selected() {
+        .Some(.Inside(i)) => a.open.files[i].path.clone(),
+        .Some(.Dir(i)) => a.dirs[i].path.clone(),
+        .Some(.Stash(i)) => a.repo.stashes[i].ref_name.clone(),
+        .Some(e) => if a.commit_of(e) is .Some(c) { c.subject.clone() } else { "" },
+        .None => "",
+    }
+}
+
+/// `feat` with a commit `big` that changes `a.txt` and two files in `src/`, and `top` after it.
+priv fn start(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    let _ = git(work, ["config", "hotfoot.icons", "false"])
+    std.sys.Fs.make_dir_all("$work/src")?
+    std.sys.write_text("$work/src/one.ts", "1\n")?
+    std.sys.write_text("$work/src/two.ts", "2\n")?
+    hotfoot.history_tests.commit(work, "a.txt", "ONE\ntwo\nTHREE\n", "big")?
+    hotfoot.history_tests.commit(work, "top.txt", "top\n", "top")?
+    a.refresh()
+    hotfoot.history_tests.select(mut a, "big")
+    a.show_selected()
+    a
+}
+
+test "enter opens a commit, whose files are a tree with one diff at a time, and esc goes back to it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        assert a.key(.Changes, 'l', 0) is .Focus(.Diff) && a.key(.Changes, '\t', 0) is .Focus(.Diff) && !a.is_open()
+        press(mut a, "\n")?
+        assert a.is_open() && on(a) == "a.txt"
+        let list = seen(mut a, .Changes)
+        assert list[1] == " \u{2039} big" && list[2] == "   ${a.open.hash[0..7]}  3 files  +4 -2"
+        assert list[4].ends_with("M a.txt") && list[5] == " \u{25be} src/" && list[6] == "   A one.ts" && list[7] == "   A two.ts" && list[8] == ""
+        assert hotfoot.view.entry_at(a, 3) is .None && hotfoot.view.entry_at(a, 4) == .Some(0)
+        assert seen(mut a, .Diff)[0] == " a.txt" && a.diff.rows[a.diff_cursor].text == "one"
+
+        press(mut a, "jj")?
+        assert on(a) == "src/one.ts" && a.wants(.Show) is .None && a.diff.rows[0].text == "src/one.ts"
+        assert a.diff_files().len() == 1 && a.title(.Diff) == "src/one.ts"
+        press(mut a, "k")?
+        assert on(a) == "src/" && a.diff_files().len() == 2 && a.diff.rows[0].text == "2 files"
+        press(mut a, "\n")?
+        assert a.entries.len() == 2 && seen(mut a, .Changes)[5].contains("\u{25b8} src/ 2")
+        press(mut a, "`")?
+        assert a.entries.len() == 3 && on(a) == "src/one.ts"
+        assert a.key(.Changes, terminal.KEY_ENTER, 0) is .Focus(.Diff)
+        press(mut a, "`\n/two\n")?
+        assert a.sought(.Changes) == "two"
+        escape(mut a)
+        assert a.is_open() && a.sought(.Changes) == ""
+        escape(mut a)
+        assert !a.is_open() && on(a) == "big" && a.diff_files().len() == 3
+        press(mut a, "\n")?
+        assert a.entries.len() == 4
+        press(mut a, "h")?
+        assert !a.is_open() && on(a) == "big"
+        assert a.key(.Changes, 'q', 0) is .Quit
+    }
+}
+
+test "a search of the commits goes on after one of them was open" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "g/feat one\n\n")?
+        assert a.is_open() && a.sought(.Changes) == ""
+        escape(mut a)
+        assert a.sought(.Changes) == "feat one" && on(a) == "feat one"
+    }
+}
+
+test "a file shown alone has the same lines and numbers as in the whole commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let whole: Vec<str> = []
+        for r in a.diff.rows { if r.hunk is .Some(h) { whole.push("${a.diff.hunks[h].path}:${r.old}:${r.new}:${r.text}") } }
+        press(mut a, "\n")?
+        let alone: Vec<str> = []
+        for i in 0..a.entries.len() {
+            if !(a.entries[i] is .Inside(_)) { continue }
+            a.select(i)
+            for r in a.diff.rows { if r.hunk is .Some(h) { alone.push("${a.diff.hunks[h].path}:${r.old}:${r.new}:${r.text}") } }
+        }
+        assert whole.len() > 8 && std.text.join(alone, "\n") == std.text.join(whole, "\n")
+        press(mut a, "gG")?
+        assert a.key(.Changes, 'e', 0) is .Open { path, line } && path == "src/two.ts" && line == 1
+        std.sys.Fs.remove("${t.path()}/work/src/two.ts")?
+        assert a.key(.Changes, 'e', 0) is .None && a.message == "src/two.ts is no longer there"
+    }
+}
+
+test "an open commit is reworded and split, and stays open as what it has become" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        press(mut a, "\njjr")?
+        for _ in 0..3u64 { let _ = a.key(.Changes, terminal.KEY_BACKSPACE, 0) }
+        press(mut a, "large\n")?
+        assert !a.failed && a.is_open() && a.open.subject == "large" && a.open.hash == git(work, ["rev-parse", "HEAD~1"]) && on(a) == "src/one.ts"
+        press(mut a, "z")?
+        if a.mode is .Confirm { .. } { press(mut a, "y")? }
+        assert a.is_open() && a.open.subject == "big" && a.open.hash == git(work, ["rev-parse", "HEAD~1"])
+
+        in_diff(mut a, "n bjust one\n")?
+        assert !a.failed && git(work, ["log", "--format=%s", "-n", "4"]).replace("\n", ",") == "top,big,just one,feat one"
+        assert git(work, ["show", "--format=", "--name-only", "HEAD~2"]) == "src/one.ts"
+        assert a.open.subject == "big" && a.open.hash == git(work, ["rev-parse", "HEAD~1"]) && a.open.files.len() == 2
+        escape(mut a)
+        assert on(a) == "big"
+    }
+}
+
+/// Puts the cursor of the diff on the line `old` and writes `new` there, or below it with `o`.
+priv fn write(mut a: hotfoot.app.App, old: str, key: str, new: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    a.diff_cursor = a.diff.rows.find_index({ r => r.text == old && r.hunk is .Some(_) }) ?? 9999
+    in_diff(mut a, key)?
+    let _ = a.key(.Diff, 'u', terminal.MOD_CTRL)
+    in_diff(mut a, "$new\n")?
+}
+
+test "a line is edited in a file of an open commit, which stays open, and undo puts it back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        // The same author, date and subject once more, so that only the edit says which commit it was.
+        let _ = git(work, ["commit", "--quiet", "--allow-empty", "--reuse-message", "HEAD~1"])
+        a.refresh()
+        a.select(a.entries.find_index({ e => e is .Commit(2) }) ?? 99)
+        press(mut a, "\njjj")?
+        let (old, head) = (a.open.hash.clone(), git(work, ["rev-parse", "HEAD"]))
+        assert on(a) == "src/two.ts"
+        write(mut a, "2", "i", "deux")?
+        assert !a.failed && git(work, ["show", "HEAD~2:src/two.ts"]) == "deux" && std.sys.Fs.read_text("$work/src/two.ts")? == "deux\n"
+        assert a.is_open() && a.open.hash != old && a.open.hash == git(work, ["rev-parse", "HEAD~2"])
+        assert on(a) == "src/two.ts" && a.diff_files().len() == 1 && a.diff.rows[a.diff_cursor].text == "deux"
+        write(mut a, "deux", "o", "trois")?
+        assert git(work, ["show", "HEAD~2:src/two.ts"]) == "deux\ntrois" && a.diff.rows[a.diff_cursor].text == "trois" && a.open.tally() == (5u64, 2u64)
+        for _ in 0..2u64 { in_diff(mut a, "z")?; if a.mode is .Confirm { .. } { in_diff(mut a, "y")? } }
+        assert git(work, ["rev-parse", "HEAD"]) == head && std.sys.Fs.read_text("$work/src/two.ts")? == "2\n"
+    }
+}
+
+test "undoing an edit keeps the commit open" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "\njj")?
+        let old = a.open.hash.clone()
+        write(mut a, "1", "i", "un")?
+        assert a.is_open() && a.open.hash != old
+        in_diff(mut a, "z")?
+        if a.mode is .Confirm { .. } { in_diff(mut a, "y")? }
+        assert a.open.hash == old && on(a) == "src/one.ts" && a.diff.rows.find_index({ r => r.text == "1" && r.kind == .Add }) is .Some(_)
+    }
+}
+
+test "keys for files that aren't committed yet say why they do nothing in an open commit" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        std.sys.write_text("$work/a.txt", "later\n")?
+        a.refresh()
+        press(mut a, "\n")?
+        let head = git(work, ["rev-parse", "HEAD"])
+        for key in [" ", "d", "a"] {
+            press(mut a, key)?
+            assert a.failed && a.mode is .Browse && a.is_open()
+        }
+        assert git(work, ["rev-parse", "HEAD"]) == head && git(work, ["status", "--short"]) == " M a.txt"
+        press(mut a, "wd")?
+        assert hotfoot.history_tests.question(a).contains("big")
+        press(mut a, "y")?
+        assert !a.failed && !a.is_open() && git(work, ["log", "--format=%s", "-n", "2"]) == "top\nfeat one"
+    }
+}
+
+test "moving an open commit shows the list to move it in" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        press(mut a, "\nwk")?
+        assert !a.is_open() && a.mode is .Carry { .. } && on(a) == "big"
+        press(mut a, "\n")?
+        assert git("${t.path()}/work", ["log", "--format=%s", "-n", "2"]) == "big\ntop"
+    }
+}
+
+test "an open commit is followed when another program rewrites it, and closed when it is gone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        let old = git(work, ["rev-parse", "HEAD~1"])
+        press(mut a, "\njjj")?
+        assert on(a) == "src/two.ts"
+        // The same commit without `src/one.ts`, and `top` on it again.
+        let _ = git(work, ["switch", "--quiet", "--detach", "HEAD~1"])
+        let _ = git(work, ["rm", "--quiet", "src/one.ts"])
+        let _ = git(work, ["commit", "--quiet", "--amend", "--no-edit"])
+        let _ = git(work, ["cherry-pick", "feat"])
+        let _ = git(work, ["switch", "--quiet", "-C", "feat"])
+        a.refresh()
+        assert a.is_open() && a.open.hash != old && a.open.hash == git(work, ["rev-parse", "HEAD~1"])
+        assert a.open.files.len() == 2 && on(a) == "src/two.ts" && a.diff.rows[0].text == "src/two.ts" && a.message == ""
+
+        let _ = git(work, ["reset", "--quiet", "--hard", "HEAD~2"])
+        a.refresh()
+        assert !a.is_open() && on(a) == "first" && a.message == "The commit that was open is gone"
+    }
+}
+
+test "two commits that could be the open one are not guessed between" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        press(mut a, "\n")?
+        let _ = git(work, ["reset", "--quiet", "--soft", "HEAD~2"])
+        for _ in 0..2u64 { let _ = git(work, ["commit", "--quiet", "--allow-empty", "--reuse-message", a.open.hash.clone()]) }
+        a.refresh()
+        assert !a.is_open()
+    }
+}
+
+test "a commit that is missing halfway through a rebase stays open until that is over" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        press(mut a, "\njj")?
+        let pause = "sequence.editor=sh -c '(echo break; cat \"$$1\") > \"$$1.new\"; mv \"$$1.new\" \"$$1\"' -"
+        let _ = git(work, ["-c", "$pause", "rebase", "--quiet", "--interactive", "--force-rebase", "HEAD~2"])
+        a.refresh()
+        assert a.repo.operation == .Rebase && a.repo.commits[0].subject == "feat one"
+        assert a.is_open() && a.chosen() is .None && on(a) == "src/one.ts" && a.diff.rows[0].text == "src/one.ts"
+        press(mut a, "r")?
+        assert a.mode is .Browse
+        let _ = git(work, ["-c", "core.editor=true", "rebase", "--continue"])
+        a.refresh()
+        assert a.repo.operation == .None && a.open.hash == git(work, ["rev-parse", "HEAD~1"]) && on(a) == "src/one.ts"
+    }
+}
+
+test "another branch closes an open commit, also one that it has too" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        hotfoot.history_tests.select(mut a, "first")
+        press(mut a, "\n")?
+        assert a.is_open()
+        press(mut a, "-")?
+        assert a.repo.branch == "main" && !a.is_open() && on(a) == "first"
+    }
+}
+
+test "conflicts close an open commit, since they are what to look at" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        hotfoot.history_tests.select(mut a, "feat one")
+        press(mut a, "\n")?
+        let _ = git(work, ["switch", "--quiet", "-c", "other", "HEAD~2"])
+        hotfoot.history_tests.commit(work, "a.txt", "else\n", "else")?
+        let _ = git(work, ["merge", "--quiet", "feat"])
+        a.refresh()
+        assert !a.is_open() && a.entries.find_index({ e => e is .File(_) }) is .Some(_)
+    }
+}
+
+test "a stash opens too, and stays open when another comes on top of it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        std.sys.write_text("$work/a.txt", "stashed\n")?
+        let _ = git(work, ["stash", "--quiet"])
+        a.stashes_open = true
+        a.refresh()
+        a.select(a.entries.find_index({ e => e is .Stash(_) }) ?? 99)
+        press(mut a, "\n")?
+        assert a.is_open() && on(a) == "a.txt" && seen(mut a, .Changes)[2].starts_with("   stash@{0}  1 file")
+        std.sys.write_text("$work/top.txt", "another\n")?
+        let _ = git(work, ["stash", "--quiet"])
+        a.refresh()
+        assert on(a) == "a.txt" && seen(mut a, .Changes)[2].starts_with("   stash@{1}  1 file") && a.diff_text.contains("+stashed")
+        press(mut a, " ")?
+        assert a.mode is .Menu { title, .. } && title.starts_with("stash@{1}")
+        press(mut a, "p")?
+        assert !a.failed && !a.is_open() && git(work, ["status", "--short"]) == " M a.txt" && a.repo.stashes.len() == 1
+    }
+}
+
+test "commits of main and of the branch above open too, and can't be rewritten from here" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        let _ = git(work, ["switch", "--quiet", "--no-track", "-c", "above"])
+        hotfoot.history_tests.commit(work, "above.txt", "1\n", "higher")?
+        let _ = git(work, ["switch", "--quiet", "feat"])
+        a.refresh()
+        for (subject, file, why) in [("first", "a.txt", "Only commits on this branch"), ("higher", "above.txt", "That commit is in above")] {
+            a.select(a.entries.find_index({ e => a.commit_of(e) is .Some(c) && c.subject == subject }) ?? 99)
+            press(mut a, "\n")?
+            assert a.is_open() && on(a) == file
+            press(mut a, "r")?
+            assert a.failed && a.mode is .Browse && a.message.starts_with(why)
+            escape(mut a)
+            assert on(a) == subject
+        }
+    }
+}
+
+test "a commit without files doesn't open" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = git("${t.path()}/work", ["commit", "--quiet", "--allow-empty", "-m", "nothing"])
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "nothing")
+        press(mut a, "\n")?
+        assert !a.is_open() && a.message == "This commit changes no files"
+    }
+}
+
+test "a file of a diff that is too large to show is shown alone from the list" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        std.sys.write_text("$work/huge.txt", std.text.repeat("a line that is there many times\n", 140_000))?
+        hotfoot.history_tests.commit(work, "small.txt", "small\n", "huge")?
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "huge")
+        a.show_selected()
+        assert a.diff.hunks.len() == 0 && a.diff.rows.find_index({ r => r.text.contains("enter on a file") }) is .Some(_)
+        a.diff_cursor = a.diff.rows.find_index({ r => r.text == "small.txt" }) ?? 0
+        in_diff(mut a, "\n")?
+        assert a.is_open() && on(a) == "small.txt" && a.diff.rows[0].text == "small.txt" && a.diff.hunks.len() == 1
+    }
+}
+
+test "a file of a folder that is too large to show is shown alone from the list, committed or not" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let work = "${t.path()}/work"
+        for committed in [true, false] {
+            std.sys.write_text("$work/src/one.ts", std.text.repeat("$committed is there many times\n", 170_000))?
+            std.sys.write_text("$work/src/two.ts", "small $committed\n")?
+            if committed { let _ = git(work, ["commit", "--quiet", "--all", "-m", "huge"]) }
+            a.refresh()
+            if committed { hotfoot.history_tests.select(mut a, "huge"); press(mut a, "\n")? }
+            a.select(a.entries.find_index({ e => e is .Dir(_) }) ?? 99)
+            a.show_selected()
+            assert a.diff.hunks.len() == 0
+            a.diff_cursor = a.diff.rows.find_index({ r => r.text == "src/two.ts" }) ?? 0
+            in_diff(mut a, "\n")?
+            a.catch_up()
+            assert a.diff_files().len() == 1 && a.diff.rows[0].text == "src/two.ts" && a.diff.rows[a.diff_cursor].kind is .Add | .Del
+            if committed { escape(mut a) }
+        }
+    }
+}
+
+test "an open commit asks for no older history, and is read again after an idle app was trimmed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        a.depth = a.repo.commits.len()
+        assert a.wants(.Past) is .Run { .. }
+        press(mut a, "\njj")?
+        assert a.wants(.Past) is .None
+        a.trim_cache()
+        a.refresh()
+        assert on(a) == "src/one.ts" && a.diff.rows[0].text == "src/one.ts"
+        std.sys.write_text("${t.path()}/work/a.txt", "later\n")?
+        hotfoot.history_tests.poll_once(mut a)?
+        assert on(a) == "src/one.ts" && a.diff.rows[0].text == "src/one.ts"
+        press(mut a, "k")?
+        hotfoot.history_tests.poll_once(mut a)?
+        assert on(a) == "src/" && a.diff.rows[0].text == "2 files"
+    }
+}
+
+test "a click on the selected commit opens it, and one on the heading goes back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = start(t.path())?
+        let _ = a.tick(a.read_at + 5_000_000_000)
+        let row = (seen(mut a, .Changes).find_index({ r => r.contains("big") }) ?? 0).to_u32()
+        let at = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row, mods: 0 }
+        let _ = hotfoot.events.dispatch(mut a, .Diff, .One(.Changes), at, b"")
+        assert !a.is_open()
+        let _ = hotfoot.events.dispatch(mut a, .Changes, .One(.Changes), at, b"")
+        assert a.is_open()
+        let _ = seen(mut a, .Changes)
+        let _ = hotfoot.events.dispatch(mut a, .Changes, .One(.Changes), terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 1, mods: 0 }, b"")
+        assert !a.is_open() && on(a) == "big"
+    }
+}

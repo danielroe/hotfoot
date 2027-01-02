@@ -40,7 +40,7 @@ pub fn App.home_of(a: App, i: u64) -> str {
 
 /// Says why a key does nothing without a commit of this branch.
 pub fn App.ask_for_commit(mut a: App) {
-    if a.selected() is .Some(.Above(i)) { a.complain("That commit is in ${a.home_of(i)}: switch to it first, or move the commit with space"); return }
+    if a.chosen() is .Some(.Above(i)) { a.complain("That commit is in ${a.home_of(i)}: switch to it first, or move the commit with space"); return }
     a.complain("Select a commit first")
 }
 

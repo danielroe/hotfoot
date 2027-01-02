@@ -33,8 +33,10 @@ pub fn dispatch(mut a: hotfoot.app.App, pane: hotfoot.app.Pane, layout: Layout, 
             } else if kind == terminal.MOUSE_PRESS && button == 0 {
                 if hit == .Changes {
                     if hotfoot.view.entry_at(a, row.to_u64()) is .Some(e) {
-                        if e == a.cursor && a.entries[e] is .Dir(i) { a.fold(i) } else { a.select(e) }
-                    }
+                        if e == a.cursor && a.entries[e] is .Dir(i) { a.fold(i) }
+                        else if e == a.cursor && hit == pane && a.entries[e] is .Commit(_) | .Above(_) | .Stash(_) { a.catch_up(); a.enter_commit(.None) }
+                        else { a.select(e) }
+                    } else if a.is_open() && row.to_u64() < a.header { a.leave_commit() }
                 } else if hotfoot.view.diff_row_at(a, row.to_u64()) is .Some(i) {
                     if i == a.diff_cursor && hit == pane && a.in_list() { a.follow_list() } else { a.diff_cursor = i }
                     a.rev += 1

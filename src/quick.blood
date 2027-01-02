@@ -9,9 +9,9 @@ pub fn App.run_or_ask(mut a: App, pushed: bool, text: str, steps: Vec<Step>, don
     .None
 }
 
-/// The selected commit, if it is one that this branch adds.
+/// The selected or open commit, if it is one that this branch adds.
 pub fn App.own_commit(a: App) -> Option<u64> {
-    if a.selected() is .Some(.Commit(i)) && a.repo.commits[i].ahead { .Some(i) } else { .None }
+    if a.chosen() is .Some(.Commit(i)) && a.repo.commits[i].ahead { .Some(i) } else { .None }
 }
 
 /// Folds the selected commit into the one under it.
@@ -26,7 +26,7 @@ pub fn App.fold_commit(mut a: App, i: u64) -> Effect needs { std.sys.Process, st
 /// Adds what is staged to the selected commit, or else to the last one.
 pub fn App.add_staged(mut a: App) -> Effect needs { std.sys.Process, std.sys.Fs } {
     if a.repo.commits.len() == 0 || !has_staged(a) { a.complain("Nothing is staged"); return .None }
-    let i: u64 = if a.selected() is .Some(.Commit(k)) { k } else { 0 }
+    let i: u64 = if a.chosen() is .Some(.Commit(k)) { k } else { 0 }
     if !a.on_branch() { return .None }
     let c = a.repo.commits[i].clone()
     if !c.ahead { a.complain("Only commits on this branch can be rewritten"); return .None }

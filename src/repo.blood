@@ -8,7 +8,7 @@ const LARGEST_FILE: u64 = 64_000_000
 const OPTIONAL_LOCKS: str = "--no-optional-locks"
 
 @derive(Copy, Eq, Show)
-pub enum Area { Unstaged, Staged, Conflicted }
+pub enum Area { Unstaged, Staged, Conflicted, Committed }
 
 pub struct File {
     pub path: str
@@ -77,6 +77,8 @@ pub struct Afar {
 pub struct Stash {
     pub ref_name: str
     pub subject: str
+    /// Stays the same when stashes above it come and go.
+    pub hash: str
 }
 
 /// A commit that the upstream has and this branch doesn't.
@@ -257,13 +259,13 @@ priv fn parse_author(line: str, mut c: Commit) {
     c.time = std.num.parse_u64(line[close + 2..stop]) ?? 0
 }
 
-/// Parses `git stash list --format=%gd%x00%gs`.
+/// Parses `git stash list --format=%gd%x00%gs%x00%H`.
 pub fn parse_stashes(text: str) -> Vec<Stash> {
     let out: Vec<Stash> = []
     for line in text.split("\n") {
         if line.len() == 0 { continue }
-        let f = line.splitn("\0", 2)
-        if f.len() == 2 { out.push(Stash { ref_name: f[0].clone(), subject: f[1].clone() }) }
+        let f = line.splitn("\0", 3)
+        if f.len() == 3 { out.push(Stash { ref_name: f[0].clone(), subject: f[1].clone(), hash: f[2].clone() }) }
     }
     out
 }
@@ -473,7 +475,7 @@ pub fn load(cwd: str, hint: Hint = Hint {}) -> Option<Snapshot> needs { std.sys.
         ["for-each-ref", "--format=%(refname) %(symref) %(objectname)", "refs/remotes/*/HEAD", "refs/remotes/*/main", "refs/remotes/*/master"],
         ["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes"],
         ["config", "--get-regexp", "^(core\\.editor|user\\.email|commit\\.gpgsign|hotfoot\\.(motion|icons|theme|base)|merge\\..*\\.driver)$$"],
-        ["stash", "list", "--format=%gd%x00%gs"],
+        ["stash", "list", "--format=%gd%x00%gs%x00%H"],
     ])
     let dirs = first[0].split("\n")
     if dirs.len() < 3 { return .None }
