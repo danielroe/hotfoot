@@ -504,7 +504,9 @@ priv fn paint_diff(mut g: terminal.Grid, r: Rect, mut a: hotfoot.app.App, active
             if y < r.h { paint_edit(mut g, r, y, input, pal) }
         } else {
             let on = active && i >= span.0 && i <= span.1
-            if i < a.title_rows && a.shows_commit() { paint_title(mut g, r, y, a, i, on, pal) } else { paint_row(mut g, r, y, a.diff.rows[i], on, pal) }
+            if i < a.title_rows && a.shows_commit() { paint_title(mut g, r, y, a, i, on, pal) }
+            else if a.diff.rows[i].kind is .Total | .Listed | .More { paint_listed(mut g, r, y, a, a.diff.rows[i], on, pal) }
+            else { paint_row(mut g, r, y, a.diff.rows[i], on, pal) }
             light_matches(mut g, r, y, a.sought(.Diff), pal)
             if i < picked.len() && picked[i] && a.diff.changed_at(i) {
                 let at = r.x + NUMBER_WIDTH
@@ -560,7 +562,7 @@ priv fn paint_row(mut g: terminal.Grid, r: Rect, y: u64, row: hotfoot.diff.Row, 
             }
             return
         }
-        .Picture => { fill(mut g, r, y, plain, pal); return }
+        .Picture | .Total | .Listed | .More => { fill(mut g, r, y, plain, pal); return }
         .Side => {
             let ink = if row.side is .Some(s) && s.second { pal.pink } else { pal.cyan }
             let bg = if on { plain } else { pal.tint(ink) }
@@ -879,6 +881,7 @@ pub fn hints(a: hotfoot.app.App, pane: hotfoot.app.Pane) -> str {
         let act = if commit { "space move" } else { "space stage" }
         if a.mark is .Some(_) { return "$act these lines   x mark them   j k extend   esc cancel" }
         if a.marked.len() > 0 { return "$act what is marked   x mark more   esc clear" }
+        if a.in_list() { return if a.listed_here() is .Some(_) { "enter go to its diff   e editor   n next change   ? help" } else { "enter list them   n next change   ? help" } }
         if a.selected() is .Some(.Pull) { return "enter/l check log   m merge\u{2026}   o browser   tab back   ? help" }
         if commit { return "space move change to its own commit   i edit   x mark several   n next   ? help" }
         return "space stage change   v lines   x mark   n next   i edit   e editor   ? help"
@@ -896,7 +899,7 @@ pub fn hints(a: hotfoot.app.App, pane: hotfoot.app.Pane) -> str {
     }
 }
 
-const HELP: [(str, str); 49] = [
+const HELP: [(str, str); 50] = [
     ("", "Anywhere"),
     ("c", "commit what is staged, or everything"),
     ("S", "sign every unsigned commit on this branch"),
@@ -941,6 +944,7 @@ const HELP: [(str, str); 49] = [
     ("", "In a commit, i and o rewrite it and those above it"),
     ("n N", "next or previous change"),
     ("} {", "next or previous file in a multi-file diff"),
+    ("enter", "in the list of files, go to the diff of one"),
     ("", "Colours of commits"),
     ("", "Bright: not pushed yet"),
     ("", "Yellow: not signed"),

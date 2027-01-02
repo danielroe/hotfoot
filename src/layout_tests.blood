@@ -108,7 +108,7 @@ test "a commit in the diff pane has its subject, then its facts, and its author 
         let seen = rows(mut a, .Diff, 120)
         assert seen[0] == " fix(kit): not sent"
         assert seen[1].starts_with(" ${a.repo.commits[0].short()}  not signed  not pushed  ") && seen[1].ends_with("Other <o@x.dev>")
-        assert seen[3] == " The reason." && seen[5] == " two.txt" && !seen[6].contains("@@")
+        assert seen[3] == " The reason." && seen[5].starts_with(" A two.txt  +1") && seen[7] == " two.txt" && !seen[8].contains("@@")
         a.repo.commits[0].signature = .Good
         assert rows(mut a, .Diff, 120)[1].contains("  verified  ")
         a.select(1)

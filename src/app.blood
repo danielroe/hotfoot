@@ -623,6 +623,8 @@ priv fn App.show_text(mut a: App, e: Entry, said: str) needs { std.sys.Process, 
     a.set_diff(text)
     a.diff_stamp = a.entry_stamp(e)
     if a.diff.rows.len() > 0 { a.load_pictures(e) }
+    let list = a.list_files(e)
+    if list.len() > 0 && !(e is .Commit(_) | .Above(_)) { a.diff.prepend(std.mem.replace(mut list, [])) }
     if e is .File(i) && a.repo.files[i].area == .Conflicted {
         a.show_clashes(i)
         if a.diff.rows.len() == 0 { a.diff.rows = hotfoot.diff.note("Resolved. It is the same as in the last commit now.") }
@@ -642,6 +644,7 @@ priv fn App.show_text(mut a: App, e: Entry, said: str) needs { std.sys.Process, 
             rows.append_move(hotfoot.diff.note(body))
         }
         rows.push(hotfoot.diff.Row { kind: .Note, text: "" })
+        rows.append_move(move list)
         a.diff.prepend(move rows)
     }
     if same {
@@ -1253,7 +1256,7 @@ priv fn App.diff_key(mut a: App, code: u32) -> Effect needs { std.sys.Process, s
         'l' => if a.selected() is .Some(.Pull) { return a.open_check_log() },
         ' ' => if a.selected() is .Some(.Commit(_)) { a.ask_split() } else if a.selected() is .Some(.Above(_)) { a.ask_for_commit() } else { a.toggle_lines() },
         'i' => a.edit_line(false),
-        ENTER => if a.selected() is .Some(.Pull) { return a.open_check_log() } else { a.edit_line(false) },
+        ENTER => if a.in_list() { a.follow_list() } else if a.selected() is .Some(.Pull) { return a.open_check_log() } else { a.edit_line(false) },
         'o' => if a.selected() is .Some(.Pull) { return a.browse_check_or_pull() } else { a.edit_line(true) },
         _ => (),
     }
@@ -1506,6 +1509,10 @@ priv fn App.open(mut a: App, pane: Pane) -> Effect {
         row = a.diff.rows.find_index({ r => r.kind == .Hunk }) ?? 0
     }
     if row >= a.diff.rows.len() { return .None }
+    if pane == .Diff && a.listed_here() is .Some(n) {
+        let .Some(first) = a.first_line_of(n) else { return .Open { path: a.diff.listing.parts[n].path.clone(), line: 1 } }
+        row = first
+    }
     let .Some(h) = a.diff.rows[row].hunk else { a.complain("Move to a line first"); return .None }
     .Open { path: a.diff.hunks[h].path.clone(), line: line_at(a.diff, row) }
 }

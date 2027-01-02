@@ -1,0 +1,217 @@
+/// The list of files above the diff of a commit.
+namespace hotfoot.contents_tests
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } { hotfoot.history_tests.git(dir, args) }
+
+priv fn in_diff(mut a: hotfoot.app.App, keys: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    for i in 0..keys.len() {
+        let e = a.key(.Diff, if keys.byte(i) == '\n' { terminal.KEY_ENTER } else { keys.byte(i).to_u32() }, 0)
+        hotfoot.history_tests.drive(mut a, move e)?
+    }
+}
+
+/// The Diff pane in `w` columns, as text.
+priv fn seen(mut a: hotfoot.app.App, w: u64) -> Vec<str> {
+    let g = terminal.new_grid(w, 40)
+    hotfoot.view.paint_pane(mut g, mut a, .Diff, true)
+    let out: Vec<str> = []
+    for y in 0..39u64 {
+        let line = ""
+        for x in 0..w { line.push(terminal.cell_text(g, x, y)) }
+        out.push(line.trim_end().clone())
+    }
+    out
+}
+
+priv fn row_of(rows: Vec<str>, text: str) -> u64 { rows.find_index({ r => r.contains(text) }) ?? 999 }
+
+/// `feat` with the last commit `mixed`, which changes, adds, renames and deletes files.
+priv fn mixed(root: str) -> hotfoot.app.App needs { std.sys.Host } fails { std.sys.IoError } {
+    let a = hotfoot.history_tests.start(root)?
+    let work = "$root/work"
+    let _ = git(work, ["config", "hotfoot.icons", "false"])
+    std.sys.write_text("$work/gone.txt", "1\n2\n")?
+    std.sys.write_text("$work/old.txt", std.text.repeat("same\n", 30))?
+    hotfoot.history_tests.commit(work, "a.txt", std.text.repeat("line\n", 30), "before")?
+    let _ = git(work, ["rm", "--quiet", "gone.txt"])
+    let _ = git(work, ["mv", "old.txt", "new.txt"])
+    std.sys.Fs.make_dir_all("$work/src/a/folder/with/a/long/path")?
+    std.sys.write_text("$work/src/a/folder/with/a/long/path/component.ts", std.text.repeat("x\n", 12))?
+    hotfoot.history_tests.commit(work, "a.txt", "top\n${std.text.repeat("line\n", 28)}end\n", "mixed")?
+    a.refresh()
+    hotfoot.history_tests.select(mut a, "mixed")
+    a.show_selected()
+    a
+}
+
+const ODD: str = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\ndiff --git a/x.sql b/x.sql\nindex 1..2 100644\n--- a/x.sql\n+++ b/x.sql\n@@ -1,3 +1,2 @@\n diff --git a/no b/no\n--- a/comment\n-two\n+++ b/three\ndiff --git a/blob b/blob\nindex 1..2 100644\nBinary files a/blob and b/blob differ\ndiff --git a/dot.png b/dot.png\nnew file mode 100644\nindex 0..2\nBinary files /dev/null and b/dot.png differ\ndiff --git a/lib b/lib\nindex 1..2 160000\n--- a/lib\n+++ b/lib\n@@ -1 +1 @@\n-Subproject commit 1\n+Subproject commit 2\ndiff --git a/here b/here/gone with space b/here b/here/gone with space\ndeleted file mode 100644\nindex 1..0\n--- a/here b/here/gone with space\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-1\ndiff --git a/empty b/empty\nnew file mode 100644\nindex 0..1\ndiff --git \"a/a\\tb\" \"b/a\\tb\"\nindex 1..2 100644\n--- \"a/a\\tb\"\n+++ \"b/a\\tb\"\n@@ -1 +1 @@\n-1\n+2\n"
+
+test "an outline has what happened to each file, and its part of the diff" {
+    let parts = hotfoot.diff.outline(ODD)
+    let out: Vec<str> = []
+    for p in parts { out.push("${std.text.from_scalar(p.status.to_u32())} ${p.path} +${p.added} -${p.removed} ${p.what}".trim().clone()) }
+    assert std.text.join(out, "\n") == "M run.sh +0 -0 mode\nM x.sql +1 -2\nM blob +0 -0 binary\nA dot.png +0 -0 image\nM lib +0 -0 submodule\nD here b/here/gone with space +0 -1\nA empty +0 -0 empty\nM a\\tb +1 -1"
+    let whole = ""
+    for p in parts { whole.push(ODD[p.start..p.end]) }
+    assert whole == ODD && ODD[parts[1].start..].starts_with("diff --git a/x.sql")
+    let last = ODD[parts[7].start..].clone()
+    assert hotfoot.diff.parse(last).rows[0].text == "a\\tb"
+    assert hotfoot.diff.outline("").len() == 0
+}
+
+test "a commit's diff comes after its files, with the lines added and removed in columns" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = mixed(t.path())?
+        let wide = seen(mut a, 100)
+        assert wide[3].starts_with(" 4 files") && wide[3].ends_with("+14 -4")
+        assert wide[4].starts_with(" M a.txt") && wide[4].contains(" +2 -2")
+        assert wide[5].starts_with(" D gone.txt") && wide[5].contains("    -2")
+        assert wide[6] == " R old.txt \u{2192} new.txt"
+        assert wide[7].starts_with(" A src/a/folder/with/a/long/path/component.ts  +12") && wide[7].ends_with("\u{25a0}")
+        assert wide[8] == "" && wide[9] == " a.txt"
+        let end = (try wide[3].find("-4")).ok() ?? 0
+        for y in [4u64, 5] { assert (try wide[y].find("-2")).ok() == .Some(end) }
+        let narrow = seen(mut a, 40)
+        assert narrow[7].starts_with(" A \u{2026}") && narrow[7].contains("/component.ts  +12") && !narrow[7].contains("\u{25a0}")
+        for w in 1..20u64 { assert seen(mut a, w).len() == 39 }
+    }
+}
+
+test "enter goes from the list to a file's diff, and the other keys of the diff pass it by" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = mixed(t.path())?
+        let at = row_of(seen(mut a, 100), " D gone.txt")
+        a.diff_cursor = at
+        assert hotfoot.view.hints(a, .Diff).starts_with("enter go to its diff")
+        in_diff(mut a, "\n")?
+        assert a.diff.rows[a.diff_cursor].kind == .File && a.diff.rows[a.diff_cursor].text == "gone.txt" && a.diff_top == a.diff_cursor
+
+        a.diff_cursor = at
+        in_diff(mut a, " ")?
+        assert a.failed && a.mode is .Browse
+        in_diff(mut a, "n")?
+        assert a.diff.rows[a.diff_cursor].kind == .Add && a.diff.rows[a.diff_cursor].text == "top" && a.diff.rows[a.diff_cursor].new == 1
+        in_diff(mut a, "{")?
+        assert a.diff.rows[a.diff_cursor].text == "a.txt" && a.diff.rows[a.diff_cursor].kind == .File
+
+        a.diff_cursor = at + 2
+        let open = a.key(.Diff, 'e', 0)
+        assert open is .Open { path, line } && path.ends_with("component.ts") && line == 1
+        a.diff_cursor = at + 1
+        let open = a.key(.Diff, 'e', 0)
+        assert open is .Open { path, .. } && path == "new.txt"
+        let _ = git("${t.path()}/work", ["commit", "--quiet", "--allow-empty", "-m", "far down"])
+        std.sys.write_text("${t.path()}/work/new.txt", "${std.text.repeat("same\n", 29)}end\n")?
+        let _ = git("${t.path()}/work", ["commit", "--quiet", "--all", "--amend", "--no-edit"])
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "far down")
+        a.show_selected()
+        a.diff_cursor = a.diff.rows.find_index({ r => r.kind == .Listed }) ?? 0
+        let open = a.key(.Diff, 'e', 0)
+        assert open is .Open { path, line } && path == "new.txt" && line == 27
+    }
+}
+
+test "a line is edited below the list, which counts it, and undo puts both back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = mixed(t.path())?
+        let work = "${t.path()}/work"
+        let head = git(work, ["rev-parse", "HEAD"])
+        let before = seen(mut a, 100)[3..9].to_vec()
+        a.diff_cursor = row_of(seen(mut a, 100), " D gone.txt")
+        in_diff(mut a, "i")?
+        assert a.failed && a.mode is .Browse
+        a.diff_cursor = a.diff.rows.find_index({ r => r.text == "end" }) ?? 0
+        in_diff(mut a, "olast\n")?
+        assert !a.failed && std.sys.Fs.read_text("$work/a.txt")?.ends_with("line\nend\nlast\n")
+        assert a.diff.rows[a.diff_cursor].text == "last" && a.diff.rows[a.diff_cursor].new == 31
+        let after = seen(mut a, 100)
+        let top = a.diff.rows.find_index({ r => r.kind == .Total }) ?? 0
+        assert a.diff.listing.all_added == 15 && a.diff.rows[top + 1].text == "a.txt" && a.diff.listing.parts[0].added == 3 && after.len() == 39
+        in_diff(mut a, "z")?
+        if a.mode is .Confirm { .. } { in_diff(mut a, "y")? }
+        a.diff_cursor = 0
+        a.diff_top = 0
+        assert git(work, ["rev-parse", "HEAD"]) == head && seen(mut a, 100)[3..9].to_vec() == before
+    }
+}
+
+test "a click on the file at the cursor goes to its diff" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = mixed(t.path())?
+        let at = row_of(seen(mut a, 100), " D gone.txt")
+        let click = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: at.to_u32(), mods: 0 }
+        let _ = hotfoot.events.dispatch(mut a, .Diff, .One(.Diff), click, b"")
+        assert a.diff_cursor == at
+        let _ = hotfoot.events.dispatch(mut a, .Diff, .One(.Diff), click, b"")
+        assert a.diff.rows[a.diff_cursor].kind == .File && a.diff.rows[a.diff_cursor].text == "gone.txt"
+    }
+}
+
+test "a long list is cut short until enter asks for the rest, and marked changes stay marked" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let work = "${t.path()}/work"
+        for i in 10..40u64 { std.sys.write_text("$work/n$i.txt", "line $i\n")? }
+        hotfoot.history_tests.commit(work, "n40.txt", "line 40\n", "many")?
+        a.refresh()
+        hotfoot.history_tests.select(mut a, "many")
+        a.show_selected()
+        let before = seen(mut a, 80)
+        assert before[3].contains("31 files") && before[15] == " \u{2026} 20 more files" && before[17] == " n10.txt"
+        a.diff_cursor = a.diff.rows.find_index({ r => r.text == "line 12" }) ?? 0
+        in_diff(mut a, "x")?
+        a.diff_cursor = 15
+        in_diff(mut a, "\n")?
+        let after = seen(mut a, 80)
+        assert after[14].contains("n20.txt") && after[15].contains("n21.txt") && after[34].contains("n40.txt") && after[36] == " n10.txt"
+        let marked: Vec<str> = []
+        for i in 0..a.diff.rows.len() { if a.marked[i] { marked.push(a.diff.rows[i].text.clone()) } }
+        assert a.marked.len() == a.diff.rows.len() && std.text.join(marked, ",") == "line 12"
+        a.diff_cursor = 34
+        in_diff(mut a, "\n")?
+        assert a.diff.rows[a.diff_cursor].kind == .File && a.diff.rows[a.diff_cursor].text == "n40.txt"
+    }
+}
+
+test "a stash and a folder with several files have the list, and a file doesn't" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        let work = "${t.path()}/work"
+        std.sys.Fs.make_dir_all("$work/src")?
+        std.sys.write_text("$work/src/one.ts", "1\n")?
+        hotfoot.history_tests.commit(work, "src/two.ts", "2\n", "src")?
+        for stashed in [true, false] {
+            for f in ["one", "two"] { std.sys.write_text("$work/src/$f.ts", "changed\n")? }
+            if stashed { let _ = git(work, ["stash", "--quiet"]) }
+        }
+        a.stashes_open = true
+        a.refresh()
+        for i in 0..a.entries.len() {
+            a.cursor = i
+            a.show_selected()
+            let lists = a.diff.rows.find_index({ r => r.kind == .Total && r.text == "2 files" }) is .Some(_)
+            assert lists == (a.entries[i] is .Stash(_) | .Dir(_) || (a.entries[i] is .Commit(k) && a.repo.commits[k].subject == "src"))
+        }
+    }
+}
+
+test "neither side of a bar is rounded away, and the longest fills it" {
+    assert hotfoot.view.bar(0, 0, 0) == (0, 0)
+    assert hotfoot.view.bar(1, 1, 5000) == (1, 1)
+    assert hotfoot.view.bar(5000, 1, 5001) == (9, 1)
+    assert hotfoot.view.bar(3, 0, 3) == (3, 0)
+    assert hotfoot.view.bar(50, 50, 100) == (5, 5)
+}

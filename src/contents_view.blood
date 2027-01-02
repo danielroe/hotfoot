@@ -1,0 +1,64 @@
+/// Draws the list of files above a diff.
+namespace hotfoot.view
+
+const BAR: u64 = 10
+/// The least room for paths before the bars make way.
+const PATHS: u64 = 24
+
+/// How many cells of a bar are for added and for removed lines, when the longest stands for `most`.
+/// Neither is rounded away.
+pub fn bar(added: u64, removed: u64, most: u64) -> (u64, u64) {
+    if most == 0 { return (0, 0) }
+    let scale: u64 = std.num.max<u64>(most, BAR)
+    let plus = (added * BAR + scale - 1) / scale
+    let minus = (removed * BAR + scale - 1) / scale
+    while plus + minus > BAR { if plus >= minus { plus -= 1 } else { minus -= 1 } }
+    (plus, minus)
+}
+
+/// The end of `text` in `width` columns, and where the name of the file starts in that.
+pub fn end_of_path(text: str, width: u64) -> (str, u64) {
+    let shown = ui.tokens.fit_with(text, width, .Left, .Unicode)
+    let name = if (try shown.rfind("/")) is .Ok(slash) { slash + 1 } else if shown != text && shown.len() > 0 { "\u{2026}".len() } else { 0 }
+    (shown, name)
+}
+
+/// A row of the list: the total, a file, or how many aren't listed.
+priv fn paint_listed(mut g: terminal.Grid, r: Rect, y: u64, a: hotfoot.app.App, row: hotfoot.diff.Row, on: bool, pal: hotfoot.theme.Palette) {
+    let bg = if on { pal.selected } else { pal.bg }
+    fill(mut g, r, y, bg, pal)
+    let l = a.diff.listing
+    let numbers = std.num.max<u64>(second(l) + l.removed, l.what)
+    let free = std.u64.saturating_sub(r.w, 3 + 2 + numbers + 1)
+    let bars = free >= PATHS + 2 + BAR
+    let room = std.num.min<u64>(l.path, if bars { free - 2 - BAR } else { free })
+    let at = 3 + room + 2
+    let muted = hotfoot.theme.style(pal.muted, bg)
+    let .Some(n) = row.part else {
+        let _ = put(mut g, r, 1, y, row.text, if row.kind == .Total { hotfoot.theme.bold(pal.muted, bg) } else { muted })
+        if row.kind == .Total { paint_numbers(mut g, r, y, at, l, (l.all_added, l.all_removed), bg, pal) }
+        return
+    }
+    let p = l.parts[n]
+    let (mark, colour) = hotfoot.icon.file(p.status, a.repo.icons, pal)
+    let _ = put(mut g, r, 1, y, mark, hotfoot.theme.bold(colour, bg))
+    let (path, name) = end_of_path(row.text, room)
+    let x = put(mut g, r, 3, y, path[0..name], hotfoot.theme.style(pal.dim, bg))
+    let _ = put(mut g, r, x, y, path[name..], hotfoot.theme.style(pal.fg, bg))
+    if p.what.len() > 0 { let _ = put(mut g, r, at, y, p.what, hotfoot.theme.style(pal.dim, bg)); return }
+    paint_numbers(mut g, r, y, at, l, (p.added, p.removed), bg, pal)
+    if !bars { return }
+    let (plus, minus) = bar(p.added, p.removed, l.most)
+    let x = put(mut g, r, at + numbers + 2, y, std.text.repeat("\u{25a0}", plus), hotfoot.theme.style(pal.green, bg))
+    let _ = put(mut g, r, x, y, std.text.repeat("\u{25a0}", minus), hotfoot.theme.style(pal.red, bg))
+}
+
+/// Where the column of removed lines starts after that of added ones.
+priv fn second(l: hotfoot.diff.Listing) -> u64 { if l.added > 0 { l.added + 1 } else { 0 } }
+
+/// The lines added and removed, each at the right of its column.
+priv fn paint_numbers(mut g: terminal.Grid, r: Rect, y: u64, at: u64, l: hotfoot.diff.Listing, counts: (u64, u64), bg: terminal.Color, pal: hotfoot.theme.Palette) {
+    let (plus, minus) = ("+${counts.0}", "-${counts.1}")
+    if counts.0 > 0 { let _ = put(mut g, r, at + l.added - plus.len(), y, plus, hotfoot.theme.style(pal.green, bg)) }
+    if counts.1 > 0 { let _ = put(mut g, r, at + second(l) + l.removed - minus.len(), y, minus, hotfoot.theme.style(pal.red, bg)) }
+}

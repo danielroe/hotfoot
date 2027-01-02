@@ -36,7 +36,7 @@ pub fn dispatch(mut a: hotfoot.app.App, pane: hotfoot.app.Pane, layout: Layout, 
                         if e == a.cursor && a.entries[e] is .Dir(i) { a.fold(i) } else { a.select(e) }
                     }
                 } else if hotfoot.view.diff_row_at(a, row.to_u64()) is .Some(i) {
-                    a.diff_cursor = i
+                    if i == a.diff_cursor && hit == pane && a.in_list() { a.follow_list() } else { a.diff_cursor = i }
                     a.rev += 1
                 }
                 if hit != pane { return .Focus(hit) }

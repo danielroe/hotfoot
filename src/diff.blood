@@ -5,7 +5,7 @@ namespace hotfoot.diff
 const LONGEST_COLOURED: u64 = 2000
 
 @derive(Copy, Eq, Show)
-pub enum Kind { File, Hunk, Context, Add, Del, NoNewline, Note, Picture, Side, Ours, Theirs }
+pub enum Kind { File, Hunk, Context, Add, Del, NoNewline, Note, Picture, Side, Ours, Theirs, Total, Listed, More }
 
 /// One row of a pair of images.
 @derive(Copy)
@@ -28,6 +28,8 @@ pub struct Row {
     pub picture: Option<Slice> = .None
     /// The side of a conflict that a line, or the name above it, belongs to.
     pub side: Option<Side> = .None
+    /// Which file of `Diff.listing` a `Listed` row is for.
+    pub part: Option<u64> = .None
     pub spans: Vec<syntax.Span> = []
     /// The bytes of `text` that differ from the line it replaces.
     pub changed_from: u64 = 0
@@ -48,6 +50,8 @@ pub struct Diff {
     pub hunks: Vec<Hunk> = []
     pub added: u64 = 0
     pub removed: u64 = 0
+    /// The files listed above it, if they are.
+    pub listing: Listing = Listing {}
 }
 
 /// The highlighter's name for the language of `path`.
@@ -205,8 +209,10 @@ priv fn colour(mut lexer: syntax.Lexer, mut row: Row) {
 
 /// The new path in `diff --git a/x b/x`. A path that holds ` b/` is corrected by the `+++` line.
 priv fn path_in_header(line: str) -> str {
-    let at = line.rfind(" b/") ?? return ""
-    line[at + 3..].clone()
+    if (try line.rfind(" b/")) is .Ok(at) { return line[at + 3..].clone() }
+    // git quotes a path with a tab or a quote in it.
+    let at = line.rfind(" \"b/") ?? return ""
+    line[at + 4..line.len() - 1].clone()
 }
 
 /// Pairs each removed line with the added line that replaces it and marks what differs.

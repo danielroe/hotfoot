@@ -1,0 +1,107 @@
+/// What a unified diff says about each file, read without making rows of its lines.
+namespace hotfoot.diff
+
+/// One file of a diff.
+pub struct Part {
+    pub path: str
+    /// Where a renamed or copied file was, or empty.
+    pub from: str = ""
+    /// The letter for it in `git status`.
+    pub status: u8 = 'M'
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    /// What the change is when it has no lines to count, such as `binary`, or empty.
+    pub what: str = ""
+    /// The bytes of the diff that are about it.
+    pub start: u64
+    pub end: u64
+}
+
+/// The file in each part of a diff, in git's order.
+pub fn outline(text: str) -> Vec<Part> {
+    let bytes: [u8] = text
+    let out: Vec<Part> = []
+    let in_hunk = false
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        let first = bytes[at]
+        let from = at
+        at = end + 1
+        if first == 'd' && text[from..end].starts_with("diff --git ") {
+            in_hunk = false
+            let line = text[from..end].clone()
+            out.push(Part { path: path_in_header(line), start: from, end: bytes.len() })
+            let n = out.len()
+            if n > 1 { out[n - 2].end = from }
+            continue
+        }
+        if out.len() == 0 { continue }
+        let k = out.len() - 1
+        if in_hunk {
+            if first == '+' { out[k].added += 1 } else if first == '-' { out[k].removed += 1 }
+        } else if first == '@' {
+            in_hunk = true
+        } else {
+            read_header(text[from..end], mut out[k])
+        }
+    }
+    for i in 0..out.len() { conclude(mut out[i]) }
+    out
+}
+
+priv fn read_header(line: str, mut p: Part) {
+    if line.starts_with("new file mode ") { p.status = 'A' }
+    else if line.starts_with("deleted file mode ") { p.status = 'D' }
+    else if line.starts_with("rename from ") { p.status = 'R'; p.from = line[12..].clone() }
+    else if line.starts_with("copy from ") { p.status = 'C'; p.from = line[10..].clone() }
+    else if line.starts_with("new mode ") { p.what = "mode" }
+    else if line.starts_with("Binary files ") { p.what = "binary" }
+    else if line.starts_with("+++ b/") { p.path = named_in(line) }
+    else if line.starts_with("--- a/") && p.status == 'D' { p.path = named_in(line) }
+    if line.ends_with(" 160000") && (line.starts_with("index ") || line.contains(" file mode ")) { p.what = "submodule" }
+}
+
+/// The path after `+++ b/` or `--- a/`, where git puts a tab after one with spaces.
+priv fn named_in(line: str) -> str { line[6..].strip_suffix("\t") ?? line[6..].clone() }
+
+priv fn conclude(mut p: Part) {
+    if p.what == "submodule" { p.added = 0; p.removed = 0; return }
+    if p.what == "binary" && hotfoot.picture.is_image(p.path) { p.what = "image" }
+    if p.added + p.removed > 0 { p.what = "" }
+    else if p.what.len() == 0 && p.from.len() == 0 { p.what = "empty" }
+}
+
+/// The list of files above a diff, and how wide its columns are.
+pub struct Listing {
+    pub parts: Vec<Part> = []
+    /// The widest path of those shown, the widest number on each side or 0 without any, and the widest word.
+    pub path: u64 = 0
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    pub what: u64 = 0
+    /// The most lines changed in one file.
+    pub most: u64 = 0
+    pub all_added: u64 = 0
+    pub all_removed: u64 = 0
+}
+
+/// What a file is called in the list, with the old name of a renamed one.
+pub fn Part.label(p: Part) -> str { if p.from.len() > 0 { "${p.from} \u{2192} ${p.path}" } else { p.path.clone() } }
+
+/// Lays out the columns for a list that shows the first `shown` of `parts`.
+pub fn listing(move parts: Vec<Part>, shown: u64) -> Listing {
+    let l = Listing {}
+    for i in 0..parts.len() {
+        l.all_added += parts[i].added
+        l.all_removed += parts[i].removed
+        l.most = std.num.max<u64>(l.most, parts[i].added + parts[i].removed)
+        if i >= shown { continue }
+        l.path = std.num.max<u64>(l.path, ui.tokens.str_width_with(parts[i].label(), .Unicode))
+        l.what = std.num.max<u64>(l.what, parts[i].what.len())
+    }
+    if l.all_added > 0 { l.added = "+${l.all_added}".len() }
+    if l.all_removed > 0 { l.removed = "-${l.all_removed}".len() }
+    l.parts = parts
+    l
+}

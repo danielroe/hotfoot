@@ -1,0 +1,69 @@
+/// The list of files above the diff of a commit, and going from there to each one's part of it.
+namespace hotfoot.app
+
+/// A longer list shows one file less than this many rows, and how many more there are.
+const MOST_LISTED: u64 = 12
+
+/// The rows that list the files of the diff, to go above it. One that is alone is listed only for a commit.
+pub fn App.list_files(mut a: App, e: Entry) -> Vec<hotfoot.diff.Row> {
+    let least: u64 = match e { .Commit(_) | .Above(_) => 1, .Stash(_) | .Dir(_) | .Branch(_) => 2, _ => return [] }
+    let parts = hotfoot.diff.outline(a.diff_text)
+    let n = parts.len()
+    if n < least { return [] }
+    let shown = if n > MOST_LISTED { MOST_LISTED - 1 } else { n }
+    let rows: Vec<hotfoot.diff.Row> = []
+    if n > 1 { rows.push(hotfoot.diff.Row { kind: .Total, text: "$n files" }) }
+    for i in 0..shown { rows.push(listed(parts[i], i)) }
+    if shown < n { rows.push(hotfoot.diff.Row { kind: .More, text: "\u{2026} ${n - shown} more files" }) }
+    rows.push(hotfoot.diff.Row { kind: .Note, text: "" })
+    a.diff.listing = hotfoot.diff.listing(move parts, shown)
+    rows
+}
+
+priv fn listed(p: hotfoot.diff.Part, i: u64) -> hotfoot.diff.Row { hotfoot.diff.Row { kind: .Listed, text: p.label(), part: .Some(i) } }
+
+/// The file that the cursor of the diff pane is on in the list, if it is there.
+pub fn App.listed_here(a: App) -> Option<u64> { if a.diff_cursor < a.diff.rows.len() { a.diff.rows[a.diff_cursor].part } else { .None } }
+
+/// Whether enter does something in the list at the cursor of the diff pane.
+pub fn App.in_list(a: App) -> bool { a.listed_here() is .Some(_) || (a.diff_cursor < a.diff.rows.len() && a.diff.rows[a.diff_cursor].kind == .More) }
+
+/// Goes to the diff of the file at the cursor, or lists the files that were left out.
+pub fn App.follow_list(mut a: App) {
+    let .Some(n) = a.listed_here() else { a.list_the_rest(); return }
+    let files = a.diff_files()
+    if n >= files.len() { a.complain("This diff is too large to show here"); return }
+    a.mark = .None
+    a.diff_cursor = files[n].0
+    a.diff_top = files[n].0
+    a.rev += 1
+}
+
+priv fn App.list_the_rest(mut a: App) {
+    let at = a.diff_cursor
+    let first = MOST_LISTED - 1
+    let rest: Vec<hotfoot.diff.Row> = []
+    for i in first + 1..a.diff.listing.parts.len() { rest.push(listed(a.diff.listing.parts[i], i)) }
+    a.mark = .None
+    if a.marked.len() > 0 {
+        let marked = a.marked[0..at].to_vec()
+        for _ in 0..rest.len() { marked.push(false) }
+        for m in a.marked[at..] { marked.push(m) }
+        a.marked = marked
+    }
+    a.diff.rows[at] = listed(a.diff.listing.parts[first], first)
+    a.diff.insert_below(at, move rest)
+    let parts = std.mem.replace(mut a.diff.listing.parts, [])
+    let n = parts.len()
+    a.diff.listing = hotfoot.diff.listing(move parts, n)
+    a.rev += 1
+}
+
+/// The row of the first line of file `n` in the list, if its diff has any.
+pub fn App.first_line_of(a: App, n: u64) -> Option<u64> {
+    let files = a.diff_files()
+    if n >= files.len() { return .None }
+    let end = if n + 1 < files.len() { files[n + 1].0 } else { a.diff.rows.len() }
+    for i in files[n].0..end { if a.diff.rows[i].kind == .Hunk { return .Some(i) } }
+    .None
+}
