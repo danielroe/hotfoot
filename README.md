@@ -2,6 +2,13 @@
 
 A very fast, opinionated git client for your terminal, with first-class support for [Rex](https://www.superlogical.com/rex). Written in [Blood](https://blood-lang.org).
 
+![hotfoot opens over a tab in Rex and moves quickly through ten changed files. One line is staged and committed, the new commit is moved below two others, and the branch is signed and pushed.](docs/demo.webp)
+
+<sub>hotfoot in Rex, in real time.</sub>
+
+> [!NOTE]
+> You should probably use [lazygit](https://github.com/jesseduffield/lazygit). It's a great project! hotfoot is still in rapid development, so expect breakage (and quick fixes).
+
 hotfoot shows your branch as a single column, with a diff in a separate pane. You can:
 
 - Stage files, changes or single lines, and make simple changes directly in the diff.
@@ -40,7 +47,8 @@ Then run `hotfoot` in a repository, and press <kbd>?</kbd> to see the keys.
 
 ## Use it in Rex
 
-> [!IMPORTANT] You need Rex Server 1.1.0-preview.4 or newer. This is a preview release of Rex, and the plugin protocol is not public yet, so a Rex update may break hotfoot at any point.
+> [!IMPORTANT]
+> You need Rex Server 1.1.0-preview.4 or newer. This is a preview release of Rex, and the plugin protocol is not public yet, so a Rex update may break hotfoot at any point.
 
 1. Copy the contents of [`rex/init.lua`](rex/init.lua) into `~/.config/rex/init.lua`. Homebrew installs a copy at `$(brew --prefix)/share/hotfoot/rex/init.lua`.
 2. Run `rex config reload`.
@@ -111,6 +119,21 @@ Your editor is the first of `GIT_EDITOR`, git's `core.editor`, `VISUAL` and `EDI
 
 **Failed checks.** In the pull request pane, pressing <kbd>Enter</kbd> on a failed GitHub Actions check shows its log, and you can open it in your browser with <kbd>o</kbd>.
 
+## Benchmark
+
+<!-- bench:start -->
+|  | hotfoot 0.1.0 | lazygit 0.68.0 |
+| --- | ---: | ---: |
+| Start, until files and commits are shown | 65 ms | 182 ms |
+| Move to another file, until its diff is shown | 22 ms | 31 ms |
+| Memory after starting | 12 MB | 37 MB |
+| Size of the program | 3.9 MB | 21.0 MB |
+
+Medians of 20 runs in a repository with 20,000 commits, 5,000 files and 20 changed files, on Apple M2 Max, macOS 27.2.1, with git 2.55.0.
+<!-- bench:end -->
+
+Run `scripts/bench.py` to measure it on your machine and update this table. It needs [uv](https://docs.astral.sh/uv/), lazygit and Blood.
+
 ## Build from source
 
 You need Blood 0.0.28 and Clang 16 or newer.
@@ -130,4 +153,6 @@ blood test
 
 ## Licence
 
-[MIT](LICENCE)
+Made with ❤️
+
+Published under [MIT License](./LICENCE).
