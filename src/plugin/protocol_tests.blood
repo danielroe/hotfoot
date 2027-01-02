@@ -28,6 +28,19 @@ test "options can be missing or Lua's empty table" {
 }
 
 test "the plugin never claims a newer revision than it or the server has" {
-    assert hotfoot.protocol.welcome(71).contains("\"api_revision\":69")
+    assert hotfoot.protocol.welcome(78).contains("\"api_revision\":77")
     assert hotfoot.protocol.welcome(60).contains("\"api_revision\":60")
+}
+
+test "commands are declared as actions in the form that the revision has" {
+    let one = "\"action\":{\"title\":\"Hotfoot: Push\"}"
+    let list = "\"actions\":[{\"name\":\"push\",\"title\":\"Hotfoot: Push\"}]"
+    for revision in [69u64, 71] {
+        let w = hotfoot.protocol.welcome(revision)
+        assert w.contains(one) && !w.contains("\"actions\"")
+    }
+    for revision in [72u64, 77] {
+        let w = hotfoot.protocol.welcome(revision)
+        assert w.contains(list) && !w.contains("\"action\"")
+    }
 }

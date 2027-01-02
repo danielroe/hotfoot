@@ -69,7 +69,7 @@ test "host serves hello, block.create, terminal.open, block.close and shutdown o
         let out_r_fd = std.os.into_raw(move out_r)
         let out_w_fd = std.os.into_raw(move out_w)
         let msgs = std.text.join([
-            "{\"type\":\"hello\",\"api_revision\":71,\"data_endpoint\":\"$sock\"}",
+            "{\"type\":\"hello\",\"api_revision\":78,\"api_min_revision\":72,\"data_endpoint\":\"$sock\"}",
             "{\"type\":\"block.create\",\"id\":1,\"block_id\":\"b1\",\"session_id\":\"s1\",\"flavor\":\"changes\",\"options\":{\"cwd\":\"$work\"}}",
             "{\"type\":\"terminal.open\",\"id\":2,\"block_id\":\"b1\",\"stream_id\":7,\"token\":\"Y9qYSYUcki1hi98OugML9g\",\"size\":{\"columns\":60,\"rows\":20}}",
             "{\"type\":\"block.call\",\"id\":3,\"block_id\":\"b1\",\"method\":\"missing\"}",
@@ -87,7 +87,7 @@ test "host serves hello, block.create, terminal.open, block.close and shutdown o
         let replies_raw = read_all(out_r_fd)
         std.sys.Net.close_quiet(std.os.from_raw(out_r_fd))
         let replies = std.text.from_utf8_lossy(replies_raw.view_of())
-        assert replies.contains("\"type\":\"welcome\"") && replies.contains("\"api_revision\":69")
+        assert replies.contains("\"type\":\"welcome\"") && replies.contains("\"api_revision\":77")
         assert replies.contains("\"id\":1") && replies.contains("\"id\":2")
         assert replies.contains("\"id\":3") && replies.contains("\"code\":\"not_found\"")
         assert replies.contains("\"id\":4")

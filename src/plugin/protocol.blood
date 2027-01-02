@@ -2,7 +2,9 @@
 /// terminal. Rex has not published it, so every message shape lives in this file.
 namespace hotfoot.protocol
 
-pub const REVISION: u64 = 69
+pub const REVISION: u64 = 77
+/// The first revision where a method has a list, `actions`. In older ones it has a single `action`.
+const ACTION_LISTS: u64 = 72
 pub const CREATOR: str = "dev.roe.hotfoot"
 
 pub const FRAME_INPUT: u8 = 1
@@ -89,7 +91,7 @@ pub fn welcome(server_revision: u64) -> str {
                 w.field_str("description", "Git status, history and diffs.")
                 w.field_bool("data_streams", true)
                 w.field_object("api") { mut w =>
-                    w.field_object("methods") { mut w => for (name, title, _) in COMMANDS { method(mut w, name, title) } }
+                    w.field_object("methods") { mut w => for (name, title, _) in COMMANDS { method(mut w, name, title, revision) } }
                 }
                 w.field_array("flavors") { mut w =>
                     flavor(mut w, "changes", "Changes", "Changed files and the commits on this branch.")
@@ -101,7 +103,7 @@ pub fn welcome(server_revision: u64) -> str {
     w.finish()
 }
 
-priv fn method(mut w: std.json.Writer, name: str, title: str) {
+priv fn method(mut w: std.json.Writer, name: str, title: str, revision: u64) {
     w.field_object(name) { mut w =>
         w.field_str("description", title)
         for schema in ["input_schema", "output_schema"] {
@@ -110,7 +112,16 @@ priv fn method(mut w: std.json.Writer, name: str, title: str) {
                 w.field_bool("additionalProperties", false)
             }
         }
-        w.field_object("action") { mut w => w.field_str("title", "Hotfoot: $title") }
+        if revision < ACTION_LISTS {
+            w.field_object("action") { mut w => w.field_str("title", "Hotfoot: $title") }
+        } else {
+            w.field_array("actions") { mut w =>
+                w.object { mut w =>
+                    w.field_str("name", name)
+                    w.field_str("title", "Hotfoot: $title")
+                }
+            }
+        }
     }
 }
 
