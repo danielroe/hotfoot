@@ -16,6 +16,10 @@ const NAME_NS: u64 = 80_000_000
 const REST_NS: u64 = 400_000_000
 /// Two blocks that open together share one read of the repository.
 const FRESH_NS: u64 = 250_000_000
+/// Two panes that Rex creates within this time of each other were opened together.
+const TOGETHER_NS: u64 = 5_000_000_000
+/// The file in a block's snapshot that holds its `pair`.
+const PAIR: str = "pair"
 /// The alternate screen, no cursor, mouse buttons and drags, focus reports and bracketed paste.
 const ENTER: str = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?2004h"
 
@@ -25,6 +29,10 @@ pub struct Block {
     token: u64
     pane: hotfoot.app.Pane
     app: u64
+    /// The same in both panes of one hotfoot: the ID of the first. Empty in a pane that was opened alone.
+    pair: str = ""
+    /// When it was created, or 0 when it was restored.
+    born: u64 = 0
     fd: i32 = -1
     stream: u64 = 0
     /// Bytes written after the token, which `data.closed` has to report.
@@ -51,6 +59,8 @@ pub struct Host {
     apps: Vec<hotfoot.app.App> = []
     /// What the blocks of each app were opened with, at the app's index.
     keys: Vec<str> = []
+    /// The block where a key was last pressed in each app, at the app's index.
+    typists: Vec<str> = []
     /// Monotonic touch order for each app, for trimming caches of idle repositories.
     touched: Vec<u64> = []
     touch_seq: u64 = 0
@@ -187,11 +197,11 @@ priv fn animate(mut h: Host) needs { std.sys.Clock, std.sys.Fs } {
     }
 }
 
-/// Closes the popups whose question was answered in the pane, or whose panes are gone.
+/// Closes the popups whose question was answered in the pane, or whose hotfoot is gone.
 priv fn close_popups(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>) needs { std.sys.Host } {
     for i in 0..h.apps.len() {
         if !hotfoot.jobs.has(jobs, i, .Popup) { continue }
-        if h.apps[i].popup == .Open && h.blocks.find_index({ b => b.app == i && b.fd >= 0 }) is .Some(_) { continue }
+        if h.apps[i].popup == .Open && index_of(h, h.typists[i]) is .Some(k) && panes_of(h, k).find_index({ p => h.blocks[p].fd >= 0 }) is .Some(_) { continue }
         if h.apps[i].popup == .Open { h.apps[i].popup = .Ready; h.apps[i].mode = .Browse }
         hotfoot.jobs.close_popup(mut jobs, i)
         h.apps[i].clean_popup()
@@ -220,18 +230,18 @@ priv fn start(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, app: u64, task: hotf
 priv fn settle(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, f: hotfoot.jobs.Finished) -> u64 needs { std.sys.Host } {
     match h.apps[f.app].finished(f.task, f.ok, f.stdout, f.stderr) {
         .Run { task, argv } => { start(mut h, mut jobs, f.app, task, argv); f.app }
-        .Go(path) => go(mut h, f.app, path),
+        .Go(path) => if index_of(h, h.typists[f.app]) is .Some(i) && h.blocks[i].app == f.app { go(mut h, i, path) } else { f.app },
         _ => f.app,
     }
 }
 
-/// Shows the worktree at `path` in the panes of the app numbered `app`.
-priv fn go(mut h: Host, app: u64, path: str) -> u64 needs { std.sys.Host } {
-    let group = h.keys[app].split("\0")[0].clone()
+/// Shows the worktree at `path` in the hotfoot that block `i` is in.
+priv fn go(mut h: Host, i: u64, path: str) -> u64 needs { std.sys.Host } {
+    let group = h.keys[h.blocks[i].app].split("\0")[0].clone()
+    let panes = panes_of(h, i)
     let next = app_for(mut h, group, path)
-    for k in 0..h.blocks.len() {
-        if h.blocks[k].app == app { h.blocks[k].app = next; h.blocks[k].drawn = 0; h.blocks[k].title = "" }
-    }
+    for k in panes { h.blocks[k].app = next; h.blocks[k].drawn = 0; h.blocks[k].title = "" }
+    h.typists[next] = h.blocks[i].id.clone()
     h.apps[next].refresh()
     next
 }
@@ -293,6 +303,19 @@ priv fn index_of(h: Host, block: str) -> Option<u64> {
     h.blocks.find_index { b => b.id == block }
 }
 
+/// The other pane of the hotfoot that block `i` is in. Two panes that were each opened alone belong
+/// together when they show the same repository in the same session.
+priv fn other_pane(h: Host, i: u64) -> Option<u64> {
+    let a = h.blocks[i]
+    h.blocks.find_index { b =>
+        b.pane != a.pane && b.pair == a.pair && (a.pair.len() > 0 || (b.app == a.app && b.session == a.session))
+    }
+}
+
+priv fn panes_of(h: Host, i: u64) -> Vec<u64> {
+    if other_pane(h, i) is .Some(k) { [i, k] } else { [i] }
+}
+
 priv fn handle(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs.Job>, m: hotfoot.protocol.Message) needs { std.sys.Host, std.os.Libc } {
     let id = m.id ?? 0
     match m.kind {
@@ -300,8 +323,17 @@ priv fn handle(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs
             h.endpoint = m.data_endpoint.clone()
             send(mut h, hotfoot.protocol.welcome(m.api_revision))
         }
-        "ping" | "block.snapshot" => send(mut h, hotfoot.protocol.reply(id)),
-        "block.event" => send(mut h, hotfoot.protocol.ack(m.block_id, m.seq)),
+        "ping" => send(mut h, hotfoot.protocol.reply(id)),
+        "block.snapshot" => {
+            if index_of(h, m.block_id) is .Some(i) && h.blocks[i].pair.len() > 0 && m.dir.len() > 0 {
+                if (try std.sys.write_text("${m.dir}/$PAIR", h.blocks[i].pair)) is .Err(e) { log("could not save a pane: ${e.kind}") }
+            }
+            send(mut h, hotfoot.protocol.reply(id))
+        }
+        "block.event" => {
+            if hotfoot.protocol.moved_to(m) is .Some(session) && index_of(h, m.block_id) is .Some(i) { h.blocks[i].session = session }
+            send(mut h, hotfoot.protocol.ack(m.block_id, m.seq))
+        }
         "block.create" | "block.restore" => {
             create(mut h, m)
             send(mut h, hotfoot.protocol.reply(id))
@@ -311,6 +343,7 @@ priv fn handle(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.jobs
             .None => send(mut h, hotfoot.protocol.refuse(id, "not_found", "there is no such block")),
         },
         "block.call" => if index_of(h, m.block_id) is .Some(i) && hotfoot.protocol.key_of(m.method) is .Some(key) {
+            h.typists[h.blocks[i].app] = h.blocks[i].id.clone()
             let effect = h.apps[h.blocks[i].app].command(h.blocks[i].pane, key)
             perform(mut h, mut poll, mut jobs, i, effect)
             close_popups(mut h, mut jobs)
@@ -363,6 +396,7 @@ priv fn app_for(mut h: Host, group: str, cwd: str) -> u64 needs { std.sys.Env, s
     }
     h.keys.push(key)
     h.touched.push(h.touch_seq)
+    h.typists.push("")
     let a = hotfoot.app.App.new(cwd)
     a.popups = true
     a.titled = true
@@ -371,13 +405,21 @@ priv fn app_for(mut h: Host, group: str, cwd: str) -> u64 needs { std.sys.Env, s
     h.apps.len() - 1
 }
 
-priv fn create(mut h: Host, m: hotfoot.protocol.Message) needs { std.sys.Env, std.sys.Fs } {
+priv fn create(mut h: Host, m: hotfoot.protocol.Message) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let options = hotfoot.protocol.options_of(m)
     let cwd = if options.cwd.len() > 0 { options.cwd.clone() } else { std.sys.Env.var("HOME") ?? "/" }
     let app = app_for(mut h, options.group, cwd)
     let pane = if m.flavor == "diff" { hotfoot.app.Pane.Diff } else { hotfoot.app.Pane.Changes }
+    let pair = if m.dir.len() > 0 { std.sys.Fs.read_text("${m.dir}/$PAIR") ?? "" } else { "" }
+    let born = if m.kind == "block.create" { std.sys.Clock.now() } else { 0 }
+    if born > 0 && h.blocks.find_index({ b =>
+        b.pair.len() == 0 && b.app == app && b.session == m.session_id && b.pane != pane && b.born > 0 && born - b.born < TOGETHER_NS
+    }) is .Some(k) {
+        pair = h.blocks[k].id.clone()
+        h.blocks[k].pair = pair.clone()
+    }
     h.blocks.push(Block {
-        id: m.block_id.clone(), session: m.session_id.clone(), token: h.next_token, pane, app,
+        id: m.block_id.clone(), session: m.session_id.clone(), token: h.next_token, pane, app, pair, born,
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
         screen: terminal.Screen.new(look(), 80, 24), active: pane == .Changes,
     })
@@ -437,10 +479,17 @@ priv fn hang_up(mut b: Block, mut poll: std.sys.Poller) needs { std.sys.Poll, st
 
 /// Draws every open block whose app has changed since it was last drawn.
 priv fn redraw(mut h: Host, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    for app in 0..h.apps.len() {
+        if h.blocks.find_index({ b => b.app == app && b.pane == .Changes && b.fd >= 0 }) is .None { continue }
+        let report = h.apps[app].report()
+        if report.len() == 0 { continue }
+        for k in 0..h.blocks.len() {
+            if h.blocks[k].app == app && h.blocks[k].pane == .Changes && h.blocks[k].fd >= 0 { h.blocks[k].tx.push_str(report) }
+        }
+    }
     for i in 0..h.blocks.len() {
         let app = h.blocks[i].app
         if h.blocks[i].fd < 0 { continue }
-        if h.blocks[i].pane == .Changes { h.blocks[i].tx.push_str(h.apps[app].report()) }
         if h.blocks[i].drawn != h.apps[app].rev { draw(mut h.blocks[i], mut h.apps[app]) }
         flush(mut h.blocks[i], mut poll)
     }
@@ -537,6 +586,7 @@ priv fn type_into(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.j
         }
         if ev is .Key { .. } | .Mouse { .. } { set_active(mut h, i, true) }
         let app = h.blocks[i].app
+        if ev is .Key { .. } { h.typists[app] = h.blocks[i].id.clone() }
         let effect = hotfoot.events.dispatch(mut h.apps[app], pane, .One(pane), ev, h.blocks[i].screen.rx.view_of())
         perform(mut h, mut poll, mut jobs, i, effect)
         let current = h.blocks[i].app
@@ -551,11 +601,9 @@ priv fn set_active(mut h: Host, i: u64, on: bool) {
     h.blocks[i].active = on
     h.blocks[i].drawn = 0
     if !on { return }
-    for k in 0..h.blocks.len() {
-        if k != i && h.blocks[k].app == h.blocks[i].app && h.blocks[k].active {
-            h.blocks[k].active = false
-            h.blocks[k].drawn = 0
-        }
+    if other_pane(h, i) is .Some(k) && h.blocks[k].active {
+        h.blocks[k].active = false
+        h.blocks[k].drawn = 0
     }
 }
 
@@ -584,8 +632,7 @@ priv fn perform(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.job
     let app = h.blocks[i].app
     match effect {
         .None => (),
-        .Quit => for k in 0..h.blocks.len() {
-            if h.blocks[k].app != app { continue }
+        .Quit => for k in panes_of(h, i) {
             if h.blocks[k].fd < 0 {
                 rex(mut h, mut jobs, app, .Rex, CLOSE, [("session", h.blocks[k].session.clone()), ("block", h.blocks[k].id.clone())])
             } else {
@@ -594,8 +641,7 @@ priv fn perform(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.job
             }
         },
         .Focus(pane) => {
-            let other = h.blocks.find_index({ b => b.app == app && b.pane == pane })
-            if other is .Some(k) {
+            if other_pane(h, i) is .Some(k) && h.blocks[k].pane == pane {
                 set_active(mut h, k, true)
                 rex(mut h, mut jobs, app, .Rex, FOCUS, [("session", h.blocks[k].session.clone()), ("block", h.blocks[k].id.clone())])
             }
@@ -604,7 +650,7 @@ priv fn perform(mut h: Host, mut poll: std.sys.Poller, mut jobs: Vec<hotfoot.job
             let editor = h.apps[app].editor()
             layer(mut h, mut jobs, i, hotfoot.editor.name(editor), hotfoot.editor.open(editor, path, line))
         }
-        .Go(path) => { let _ = go(mut h, app, path) }
+        .Go(path) => { let _ = go(mut h, i, path) }
         .Shell { label, argv } => layer(mut h, mut jobs, i, label, argv),
         .Run { task, argv } => start(mut h, mut jobs, app, task, argv),
     }

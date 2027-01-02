@@ -44,7 +44,19 @@ pub struct Message {
     pub size: Option<Size>
     pub method: str = ""
     pub seq: u64 = 0
+    /// Where a block's own files go for a snapshot, and where they are when it is restored.
+    pub dir: str = ""
+    pub event: Option<std.json.Value>
 }
+
+@derive(std.Json)
+priv struct Event {
+    @std.Json(rename: "type") kind: str = ""
+    payload: Place = Place {}
+}
+
+@derive(std.Json)
+priv struct Place { session_id: str = "" }
 
 /// The commands Rex offers for a hotfoot pane, and the key that does the same inside it.
 pub const COMMANDS: [(str, str, u8); 12] = [
@@ -75,6 +87,13 @@ pub fn parse(line: [u8]) -> Message fails { std.json.Bad } {
 pub fn options_of(m: Message) -> Options {
     let .Some(v) = m.options else { return Options {} }
     try { std.json.decode<Options>(std.json.encode(v))? } catch { std.json.Bad { .. } => Options {} }
+}
+
+/// The session that a block was moved to, if that is what the event in `m` is about.
+pub fn moved_to(m: Message) -> Option<str> {
+    let .Some(v) = m.event else { return .None }
+    let e = try { std.json.decode<Event>(std.json.encode(v))? } catch { std.json.Bad { .. } => return .None }
+    if e.kind == "session_attached" && e.payload.session_id.len() > 0 { .Some(e.payload.session_id) } else { .None }
 }
 
 pub fn welcome(server_revision: u64) -> str {

@@ -110,3 +110,230 @@ test "host serves hello, block.create, terminal.open, block.close and shutdown o
         assert std.text.from_utf8_lossy(view[17..]).contains("\x1b[?1049h")
     }
 }
+
+struct Rex {
+    root: str
+    control: i32
+    heard: str = ""
+    terminals: Vec<(str, i32)> = []
+}
+
+fn Rex.tell(r: Rex, line: str) needs { std.os.Libc } { let _ = try write_all(r.control, std.bytes.of_str("$line\n")) }
+
+fn Rex.press(r: Rex, block: str, key: u8) needs { std.os.Libc } {
+    for (id, fd) in r.terminals { if id == block { let _ = try write_all(fd, [1, 0, 0, 0, 1, key]) } }
+}
+
+priv fn read_now(fd: i32) -> str needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.zeroed(65_536)
+    let n = try { std.os.Libc.read(fd, mut buf.slice_mut(0, 65_536))? } catch { std.os.Errno { .. } => 0 }
+    std.text.from_utf8_lossy(buf.view_range(0, n.to_u64()))
+}
+
+fn Rex.hears(mut r: Rex, text: str, times: u64 = 1) -> bool needs { std.os.Libc, std.sys.Clock } {
+    for _ in 0..1000 {
+        r.heard = "${r.heard}${read_now(r.control)}"
+        if r.heard.split(text).len() > times { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+fn Rex.sees(r: Rex, block: str, text: str) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let seen = ""
+    for _ in 0..1000 {
+        for (id, fd) in r.terminals { if id == block { seen = "$seen${read_now(fd)}" } }
+        if seen.contains(text) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+fn Rex.asked(r: Rex) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${r.root}/asked") ?? "" }
+
+fn Rex.is_asked(r: Rex, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1000 {
+        if r.asked().contains(text) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// `panes` has the ID and the session of each block. An ID starts with the letter of its pane.
+@inline
+fn with_rex(root: str, kind: str, saved: bool, panes: Vec<(str, str)>, body: (mut Rex) -> bool) -> bool
+    needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, std.sys.IoError }
+{
+    let sock = "$root/sock"
+    let _ = (try std.sys.Fs.remove(sock)).ok()
+    let _ = (try std.sys.Fs.remove("$root/asked")).ok()
+    let listener = std.sys.Unix.listen(sock, 8)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let (ours, theirs) = std.sys.Unix.pair()?
+    let control = std.os.into_raw(move theirs)
+    let rex_end = std.os.into_raw(move ours)
+    std.os.fcntl_nonblocking(rex_end, true)?
+    let opening = Rex { root: root.clone(), control: rex_end }
+    opening.tell("{\"type\":\"hello\",\"api_revision\":69,\"data_endpoint\":\"$sock\"}")
+    for (id, session) in panes {
+        let flavor = if id.starts_with("c") { "changes" } else { "diff" }
+        let dir = if saved { ",\"dir\":\"$root/$id\"" } else { "" }
+        opening.tell("{\"type\":\"$kind\",\"id\":1,\"block_id\":\"$id\",\"session_id\":\"$session\",\"flavor\":\"$flavor\",\"options\":{\"cwd\":\"$root/work\"}$dir}")
+    }
+    for (id, _) in panes {
+        opening.tell("{\"type\":\"terminal.open\",\"id\":2,\"block_id\":\"$id\",\"stream_id\":7,\"token\":\"Y9qYSYUcki1hi98OugML9g\",\"size\":{\"columns\":90,\"rows\":20}}")
+    }
+    let (ok, terminals) = scope {
+        let rex = fork {
+            let r = Rex { root: root.clone(), control: rex_end }
+            for (id, _) in panes {
+                let fd = try { std.os.into_raw(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => break }
+                let _ = try std.os.fcntl_nonblocking(fd, true)
+                r.terminals.push((id.clone(), fd))
+            }
+            let ok = body(mut r)
+            r.tell("{\"type\":\"shutdown\",\"id\":5}")
+            (ok, r.terminals)
+        }
+        let _ = hotfoot.watcher.beside(|| hotfoot.watcher.open(), { w => hotfoot.host.run(control, control, w) })
+        std.tasks.Task.join_ok(move rex)
+    }
+    for (_, fd) in terminals { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+    for fd in [rex_end, control] { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+    ok
+}
+
+priv fn fake_rex(root: str) needs { std.sys.Host, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let _ = hotfoot.history_tests.start(root)?
+    let file = "$root/bin/rex"
+    std.sys.Fs.make_dir_all("$root/bin")?
+    std.sys.write_text(file, "#!/bin/sh\necho \"$$*\" >> '$root/asked'\n[ \"$$2\" = hotfoot_ask ] && echo '{\"text\":\"side\"}'\nexit 0\n")?
+    let _ = std.sys.Process.run_status(hotfoot.repo.program(root, ["/bin/chmod", "+x", file]))?
+    std.sys.Env.TestControl.set("REX_BIN_DIR", "$root/bin")
+    std.sys.Env.TestControl.set("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin")
+}
+
+const TWO: [(str, str); 4] = [("c1", "s1"), ("d1", "s1"), ("c2", "s1"), ("d2", "s1")]
+
+test "tab and q stay in the hotfoot where they are pressed, also once Rex has restored it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+            let t = std.r#test.TempDir.new_in("/tmp", "hotfoot-rex-")?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            let root = t.path().clone()
+            fake_rex(root)?
+            for (id, _) in TWO { std.sys.Fs.make_dir_all("$root/$id")? }
+            assert with_rex(root, "block.create", false, TWO.to_vec()) { mut r =>
+                r.press("c2", '\t')
+                for (id, _) in TWO { r.tell("{\"type\":\"block.snapshot\",\"id\":3,\"block_id\":\"$id\",\"dir\":\"$root/$id\"}") }
+                r.is_asked("\"block\":\"d2\"}") && r.hears("\"id\":3", 4)
+            }?
+            assert with_rex(root, "block.restore", true, [("d1", "s1"), ("c2", "s1"), ("c1", "s1"), ("d2", "s1")]) { mut r =>
+                r.press("c2", 'q')
+                let closed = r.hears("data.closed", 2)
+                r.press("d1", '\t')
+                closed && r.is_asked("\"block\":\"c1\"}") && !r.heard.contains("\"data.closed\",\"block_id\":\"d1\"")
+                    && r.heard.contains("\"data.closed\",\"block_id\":\"d2\"")
+            }?
+        }
+    }
+}
+
+test "panes find each other in the session that their tab was moved to" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+            let t = std.r#test.TempDir.new_in("/tmp", "hotfoot-rex-")?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            fake_rex(t.path())?
+            assert with_rex(t.path(), "block.create", false, [("c1", "s1"), ("d1", "s1")]) { mut r =>
+                for id in ["c1", "d1"] {
+                    r.tell("{\"type\":\"block.event\",\"block_id\":\"$id\",\"seq\":1,\"event\":{\"type\":\"session_attached\",\"payload\":{\"session_id\":\"s2\",\"block_id\":\"$id\"}}}")
+                }
+                let heard = r.hears("\"ack\"", 2)
+                r.press("c1", '\t')
+                heard && r.is_asked("\"session\":\"s2\",\"block\":\"d1\"}")
+            }?
+        }
+    }
+}
+
+test "panes that were opened alone belong together within a session" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+            let t = std.r#test.TempDir.new_in("/tmp", "hotfoot-rex-")?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            fake_rex(t.path())?
+            assert with_rex(t.path(), "block.restore", false, [("d1", "s1"), ("d2", "s2"), ("c2", "s2"), ("c1", "s1")]) { mut r =>
+                r.press("c2", 'q')
+                let closed = r.hears("data.closed", 2)
+                r.press("d1", '\t')
+                closed && r.is_asked("\"block\":\"c1\"}") && !r.heard.contains("\"data.closed\",\"block_id\":\"d1\"")
+            }?
+        }
+    }
+}
+
+test "another worktree is shown only in the hotfoot that asked for it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+            let t = std.r#test.TempDir.new_in("/tmp", "hotfoot-rex-")?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            fake_rex(t.path())?
+            let _ = hotfoot.history_tests.git("${t.path()}/work", ["worktree", "add", "--quiet", "-b", "side", "../tree"])
+            assert with_rex(t.path(), "block.create", false, TWO.to_vec()) { mut r =>
+                r.press("c2", 'b')
+                // The panes get their titles in the order they were opened in.
+                r.is_asked("\"block\":\"c2\",\"label\":\"side") && !r.asked().contains("\"block\":\"c1\",\"label\":\"side")
+            }?
+        }
+    }
+}
+
+test "every hotfoot on a repository reports what is being done to it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+            let t = std.r#test.TempDir.new_in("/tmp", "hotfoot-rex-")?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            fake_rex(t.path())?
+            assert with_rex(t.path(), "block.create", false, TWO.to_vec()) { mut r =>
+                r.press("c2", 'R')
+                r.sees("c1", "7501;state=working") && r.sees("c2", "7501;state=working")
+            }?
+        }
+    }
+}
+
+test "a pane stays active while another hotfoot is used" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+            let t = std.r#test.TempDir.new_in("/tmp", "hotfoot-rex-")?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            fake_rex(t.path())?
+            assert with_rex(t.path(), "block.create", false, TWO.to_vec()) { mut r =>
+                r.press("d1", 'j')
+                let active = r.sees("d1", "space ")
+                r.press("d2", '?')
+                active && r.sees("d2", "closes help") && r.sees("d1", "closes help")
+            }?
+        }
+    }
+}
+
+test "a popup closes with the hotfoot that asked, while another is open" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+            let t = std.r#test.TempDir.new_in("/tmp", "hotfoot-rex-")?
+            defer { let _ = try std.r#test.TempDir.close(move t) }
+            fake_rex(t.path())?
+            std.sys.write_text("${t.path()}/bin/rex", "#!/bin/sh\n[ \"$$2\" = hotfoot_ask ] && exec sleep 30\nexit 0\n")?
+            assert with_rex(t.path(), "block.create", false, TWO.to_vec()) { mut r =>
+                r.press("c2", 'b')
+                let asked = r.sees("c1", "answer in the popup")
+                for id in ["c2", "d2"] { r.tell("{\"type\":\"block.close\",\"id\":4,\"block_id\":\"$id\"}") }
+                let closed = r.hears("\"id\":4", 2)
+                r.press("c1", '?')
+                asked && closed && r.sees("c1", "closes help")
+            }?
+        }
+    }
+}

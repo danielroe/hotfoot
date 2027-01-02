@@ -44,3 +44,14 @@ test "commands are declared as actions in the form that the revision has" {
         assert w.contains(list) && !w.contains("\"action\"")
     }
 }
+
+priv fn about(event: str) -> hotfoot.protocol.Message fails { std.json.Bad } {
+    hotfoot.protocol.parse(std.bytes.of_str("{\"type\":\"block.event\",\"block_id\":\"b1\",\"seq\":1,\"event\":$event}"))?
+}
+
+test "only the event about a move to another session says where a block is now" {
+    assert hotfoot.protocol.moved_to(about("{\"type\":\"session_attached\",\"payload\":{\"session_id\":\"s2\"}}")?) == .Some("s2")
+    for event in ["{\"type\":\"client_connected\",\"payload\":{\"session_id\":\"s2\"}}", "{\"type\":\"session_attached\",\"payload\":{\"session_id\":null}}", "{\"type\":\"bell\"}"] {
+        assert hotfoot.protocol.moved_to(about(event)?) is .None
+    }
+}
