@@ -4,7 +4,7 @@ namespace hotfoot.tty
 /// How long keys have to rest before the repository is looked at.
 const REST_NS: u64 = 400_000_000
 
-pub fn run(cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+pub fn run(cwd: str, watcher: hotfoot.watcher.Watcher) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
     let a = hotfoot.app.App.new(cwd)
     a.wanted = hotfoot.editor.wanted()
     a.refresh()
@@ -14,12 +14,10 @@ pub fn run(cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup
     }
     let jobs: Vec<hotfoot.jobs.Job> = Vec.new_linear()
     defer hotfoot.jobs.abandon(move jobs)
-    let watcher = hotfoot.watcher.open()
-    defer hotfoot.watcher.Watcher.close(move watcher)
     let focus = hotfoot.app.Pane.Changes
     loop {
         watcher.watch_repo(a.repo)
-        match session(mut a, mut jobs, mut watcher, mut focus) {
+        match session(mut a, mut jobs, watcher, mut focus) {
             .Quit => return 0,
             .Lost => return 1,
             .Shell(argv) => { shell(mut a, argv); a.refresh() }
@@ -37,7 +35,7 @@ pub fn run(cwd: str) -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup
 enum Ended { Quit, Lost, Shell(Vec<str>), Go(str) }
 
 /// Holds the terminal until hotfoot closes or another program needs it.
-priv fn session(mut a: hotfoot.app.App, mut jobs: Vec<hotfoot.jobs.Job>, mut watcher: hotfoot.watcher.Watcher, mut focus: hotfoot.app.Pane) -> Ended
+priv fn session(mut a: hotfoot.app.App, mut jobs: Vec<hotfoot.jobs.Job>, watcher: hotfoot.watcher.Watcher, mut focus: hotfoot.app.Pane) -> Ended
     needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys }
 {
     let host = terminal.Host.open()

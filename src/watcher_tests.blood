@@ -23,41 +23,70 @@ test "matches_repo scopes changed paths to the files and git directories of a wo
     assert hotfoot.watcher.matches_repo(["/main/.git/refs/heads/feat"], at("/w1", "/main/.git/worktrees/w1", "/main/.git"))
 }
 
-test "watcher opens cleanly and ignores non-existent directories" {
-    provide { std.sys.Host, std.os.Libc } {
-        let w = hotfoot.watcher.open()
-        defer hotfoot.watcher.Watcher.close(move w)
-        w.watch_repo(at("/nonexistent/hotfoot", "/nonexistent/hotfoot/path", ""))
-        assert w.drain().len() == 0
+test "paths that nobody takes become an overflow" {
+    let changed: Vec<str> = []
+    hotfoot.watcher.keep(mut changed, ["/a/x", "/a/y"])
+    assert changed == ["/a/x", "/a/y"]
+    for _ in 0..3_000 { hotfoot.watcher.keep(mut changed, ["/a/x", "/a/y"]) }
+    assert changed[0] == "*" && changed.len() < 4_096
+}
+
+test "a repository that can't be watched is still looked at often" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let s = at("/nonexistent/hotfoot", "/nonexistent/hotfoot/path", "")
+        let (told, patience) = hotfoot.watcher.beside(|| hotfoot.watcher.open(), { w =>
+            w.watch_repo(s)
+            (arrives(w, s, "hotfoot"), w.patience())
+        })
+        assert told && patience == 2_000_000_000
     }
 }
 
-priv fn arrives(mut w: hotfoot.watcher.Watcher, s: hotfoot.repo.Snapshot, name: str) -> bool needs { std.sys.Host, std.os.Libc } {
+priv fn arrives(w: hotfoot.watcher.Watcher, s: hotfoot.repo.Snapshot, name: str) -> bool needs { std.sys.Host, std.tasks.Tasks } {
     let end = std.sys.Clock.now() + 5_000_000_000
     while std.sys.Clock.now() < end {
-        for p in w.drain(100) { if p == "*" || (p.ends_with(name) && hotfoot.watcher.matches_repo([p.clone()], s)) { return true } }
+        for p in w.drain() { if p == "*" || (p.ends_with(name) && hotfoot.watcher.matches_repo([p.clone()], s)) { return true } }
+        let _ = try std.tasks.sleep(std.time.millis(10))
     }
     false
 }
 
-test "changes in git's directory arrive, and edits to files where they are watched" {
-    provide { std.sys.Host, std.os.Libc } {
+test "nothing waits for a watcher that is slow to open, and the repository is looked at once it is there" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer { let _ = try std.r#test.TempDir.close(move t) }
         let a = hotfoot.history_tests.start(t.path())?
-        let w = hotfoot.watcher.open()
-        defer hotfoot.watcher.Watcher.close(move w)
-        assert w.active()
-        w.watch_repo(a.repo)
-        let _ = w.drain()
-        assert hotfoot.repo.attempt(a.repo.root, ["config", "hotfoot.theme", "light"]) is .None
-        assert arrives(mut w, a.repo, "config")
-        if std.os.target() is .MacOs {
-            std.sys.write_text("${a.repo.root}/made-elsewhere.txt", "x\n")?
-            assert arrives(mut w, a.repo, "made-elsewhere.txt")
-            assert w.patience() == 10_000_000_000
-        } else {
+        let held = std.sync.Latch.new(1)
+        hotfoot.watcher.beside(|| { let _ = held.wait_timeout(std.time.seconds(20)); hotfoot.watcher.open() }, { w =>
+            let began = std.sys.Clock.now()
+            w.watch_repo(a.repo)
+            assert w.drain().len() == 0
             assert w.patience() == 2_000_000_000
-        }
+            assert std.sys.Clock.now() - began < 10_000_000_000
+            held.count_down()
+            assert arrives(w, a.repo, "work")
+        })
+    }
+}
+
+test "changes in git's directory arrive, and edits to files where they are watched" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let a = hotfoot.history_tests.start(t.path())?
+        hotfoot.watcher.beside(|| hotfoot.watcher.open(), { w =>
+            assert w.active()
+            w.watch_repo(a.repo)
+            assert arrives(w, a.repo, "work")
+            assert hotfoot.repo.attempt(a.repo.root, ["config", "hotfoot.theme", "light"]) is .None
+            assert arrives(w, a.repo, "config")
+            if std.os.target() is .MacOs {
+                assert (try std.sys.write_text("${a.repo.root}/made-elsewhere.txt", "x\n")) is .Ok(_)
+                assert arrives(w, a.repo, "made-elsewhere.txt")
+                assert w.patience() == 10_000_000_000
+            } else {
+                assert w.patience() == 2_000_000_000
+            }
+        })
     }
 }

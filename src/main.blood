@@ -13,8 +13,18 @@ priv fn print(text: str) -> u8 needs { std.sys.Stdio } {
     if (try std.sys.Stdio.write_out(text)) is .Err(_) { 1 } else { 0 }
 }
 
+/// Ends the process instead of returning, which would wait for a watcher that is still starting.
+@inline
+priv fn watched(body: hotfoot.watcher.Watcher -> u8) -> u8 needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+    hotfoot.watcher.beside(|| hotfoot.watcher.open(), { w =>
+        let code = body(w)
+        std.sys.Process.exit(code)
+        code
+    })
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, std.tasks.PoolTasks } {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
         match if args.len() > 0 { args[0].clone() } else { "." } {
@@ -23,7 +33,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("hotfoot: Rex starts rex-plugin itself, from rex.plugin in its config")
                     return 2
                 }
-                hotfoot.host.run(p.0, p.1)
+                watched { w => hotfoot.host.run(p.0, p.1, w) }
             }
             "edit-todo" => hotfoot.todo.run(args[1..].to_vec()),
             "--version" | "-V" | "-v" => print("hotfoot $VERSION\n"),
@@ -33,7 +43,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("hotfoot: unknown option $dir\n$USAGE")
                     return 2
                 }
-                hotfoot.tty.run(dir)
+                watched { w => hotfoot.tty.run(dir, w) }
             }
         }
     }

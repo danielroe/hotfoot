@@ -1,16 +1,114 @@
 /// Watches repositories with the OS filesystem watcher, so that commits, branch changes and edits made
-/// elsewhere show up without waiting for the timer.
+/// elsewhere show up without waiting for the timer. Starting, reading and stopping a native watcher can
+/// each wait for the system, so all of it happens on one thread, away from the event loops.
 namespace hotfoot.watcher
 
-/// How often the event loop drains queued filesystem events when a native watcher is open.
+/// How often the event loop takes what the thread found, and how often the thread looks.
 pub const TICK_NS: u64 = 100_000_000
 /// The least time between two looks that were set off by events.
 pub const GAP_NS: u64 = 300_000_000
 /// How often to look at a repository whose files aren't watched, and at one whose files are.
 const POLL_NS: u64 = 2_000_000_000
 const WATCHED_POLL_NS: u64 = 10_000_000_000
+/// How many changed paths are kept for an event loop that is busy before they count as an overflow.
+const MAX_CHANGED: u64 = 4_096
+
+priv struct Dirs { root: str, git_dir: str, common_dir: str }
+
+/// Shared by the event loop and the thread.
+priv struct Notes {
+    /// The repositories that the thread was asked to watch.
+    asked: Set<str>
+    /// How many of them it hasn't got to yet.
+    waiting: u64 = 0
+    /// Every one it got to has its files watched too.
+    whole: bool = true
+    /// There is a native watcher, or there can still be one.
+    active: bool = true
+    changed: Vec<str> = []
+}
 
 pub linear struct Watcher {
+    priv asks: std.sync.Sink<Dirs>
+    priv notes: std.sync.Shared<std.sync.Mutex<Notes>>
+}
+
+/// Runs `body` with a watcher whose thread calls `open`. Returns once the thread has closed it, which
+/// can take as long as the system does, so a program that is ending exits from `body`.
+@inline
+pub fn beside<R>(open: () -> Native, body: Watcher -> R) -> R needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let asked: std.sync.Channel<Dirs> = std.sync.Channel.unbounded()
+    let notes = std.sync.Shared.new_mutex(Notes { asked: Set.new() })
+    let w = Watcher { asks: asked.sink(), notes: notes.share() }
+    let out = scope {
+        let thread = fork { serve(asked, notes, open()) }
+        let out = body(w)
+        asked.close()
+        std.tasks.Task.join_ok(move thread)
+        out
+    }
+    let Watcher { asks, notes: held } = move w
+    std.sync.Sink.release(move asks)
+    std.sync.Shared.release_mutex(move held)
+    std.sync.Shared.release_mutex(move notes)
+    std.sync.Channel.release(move asked)
+    out
+}
+
+/// Whether the thread has a native watcher.
+pub fn Watcher.active(w: Watcher) -> bool { w.notes.with_mutex { mut n => n.active } }
+
+/// How long a repository can go without being looked at when no event asks for it.
+pub fn Watcher.patience(w: Watcher) -> u64 {
+    w.notes.with_mutex { mut n => if n.active && n.whole && n.waiting == 0 { WATCHED_POLL_NS } else { POLL_NS } }
+}
+
+/// Asks for a repository's git directory, its shared refs and its files to be watched. Once they are,
+/// the repository counts as changed, because nothing saw what happened to it before.
+pub fn Watcher.watch_repo(w: Watcher, s: hotfoot.repo.Snapshot) {
+    let new = w.notes.with_mutex { mut n =>
+        let new = n.asked.insert(s.root.clone())
+        if new { n.waiting += 1 }
+        new
+    }
+    if new { let _ = w.asks.try_send(Dirs { root: s.root.clone(), git_dir: s.git_dir.clone(), common_dir: s.common_dir.clone() }) }
+}
+
+/// Takes the paths that changed since the last call, or `["*"]` on overflow.
+pub fn Watcher.drain(w: Watcher) -> Vec<str> { w.notes.with_mutex { mut n => std.mem.replace(mut n.changed, []) } }
+
+/// Adds `paths` to `changed`, which becomes the mark of an overflow when it gets too long.
+pub fn keep(mut changed: Vec<str>, paths: Vec<str>) {
+    for p in paths { changed.push(p.clone()) }
+    if changed.len() > MAX_CHANGED { changed = ["*"] }
+}
+
+priv fn serve(asked: std.sync.Channel<Dirs>, notes: std.sync.Shared<std.sync.Mutex<Notes>>, move native: Native) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    defer Native.close(move native)
+    if native.inner.len() == 0 && native.trees.len() == 0 {
+        notes.with_mutex { mut n => n.active = false }
+        return
+    }
+    loop {
+        match asked.recv_timeout(TICK_NS) {
+            .Ok(dirs) => {
+                let whole = native.attach(dirs)
+                notes.with_mutex { mut n =>
+                    n.waiting -= 1
+                    n.whole = n.whole && whole
+                    keep(mut n.changed, [dirs.root.clone()])
+                }
+            }
+            .Err(.Timeout) => (),
+            .Err(.Closed) => return,
+        }
+        let changed = native.drain()
+        if changed.len() > 0 { notes.with_mutex { mut n => keep(mut n.changed, changed) } }
+    }
+}
+
+/// The OS watchers. Any call can wait for the system.
+pub linear struct Native {
     /// For git's own directories.
     priv inner: Vec<watch.Watch>
     /// For the files of a worktree. Only FSEvents covers a large tree at no cost, so this is empty
@@ -21,7 +119,7 @@ pub linear struct Watcher {
     priv overflows: Vec<watch.Overflow>
 }
 
-pub fn open() -> Watcher needs { std.sys.Fs } {
+pub fn open() -> Native needs { std.sys.Fs } {
     let inner: Vec<watch.Watch> = Vec.new_linear()
     let trees: Vec<watch.Watch> = Vec.new_linear()
     let cfg = watch.Config { ignore: ["objects", "logs", "*.lock"], coalesce_ms: 0, gitignore: false }
@@ -30,37 +128,36 @@ pub fn open() -> Watcher needs { std.sys.Fs } {
         let files = watch.Config { ignore: [".git", "node_modules"], coalesce_ms: 50, gitignore: true }
         if (try watch.Watch.open(move files)) is .Ok(w) { trees.push_linear(w) }
     }
-    Watcher { inner, trees, roots: Set.new(), events: [], overflows: [] }
+    Native { inner, trees, roots: Set.new(), events: [], overflows: [] }
 }
 
-pub fn Watcher.active(w: Watcher) -> bool { w.inner.len() > 0 || w.trees.len() > 0 }
-
-/// How long a repository can go without being looked at when no event asks for it.
-pub fn Watcher.patience(w: Watcher) -> u64 { if w.inner.len() > 0 && w.trees.len() > 0 { WATCHED_POLL_NS } else { POLL_NS } }
-
-/// Starts watching a repository's git directory, its shared refs and its files.
-pub fn Watcher.watch_repo(mut w: Watcher, s: hotfoot.repo.Snapshot) needs { std.sys.Fs } {
+/// Returns whether all of the repository is watched.
+priv fn Native.attach(mut w: Native, s: Dirs) -> bool needs { std.sys.Fs } {
+    let whole = w.inner.len() > 0 && w.trees.len() > 0
     if w.inner.len() > 0 {
-        attach_once(mut w.inner[0], mut w.roots, s.git_dir)
-        if s.common_dir.len() > 0 && s.common_dir != s.git_dir { attach_once(mut w.inner[0], mut w.roots, "${s.common_dir}/refs") }
+        whole = attach_once(mut w.inner[0], mut w.roots, s.git_dir) && whole
+        if s.common_dir.len() > 0 && s.common_dir != s.git_dir {
+            whole = attach_once(mut w.inner[0], mut w.roots, "${s.common_dir}/refs") && whole
+        }
     }
-    if w.trees.len() > 0 { attach_once(mut w.trees[0], mut w.roots, s.root) }
+    if w.trees.len() > 0 { whole = attach_once(mut w.trees[0], mut w.roots, s.root) && whole }
+    whole
 }
 
-priv fn attach_once(mut w: watch.Watch, mut roots: Set<str>, path: str) needs { std.sys.Fs } {
-    if path.len() == 0 || roots.contains(path) { return }
-    if !(std.sys.Fs.exists(path) ?? false) { return }
-    if w.attach(path) is .Some(_) { let _ = roots.insert(path.clone()) }
+priv fn attach_once(mut w: watch.Watch, mut roots: Set<str>, path: str) -> bool needs { std.sys.Fs } {
+    if roots.contains(path) { return true }
+    if path.len() == 0 || !(std.sys.Fs.exists(path) ?? false) || w.attach(path) is .None { return false }
+    roots.insert(path.clone())
 }
 
-/// Drains relevant changes, waiting up to `wait_ms` milliseconds for git's own. Returns changed paths, or `["*"]` on overflow.
-pub fn Watcher.drain(mut w: Watcher, wait_ms: u64 = 0) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+/// Takes the relevant changes that are queued. Returns changed paths, or `["*"]` on overflow.
+priv fn Native.drain(mut w: Native) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     w.events.clear()
     w.overflows.clear()
     let out: Vec<str> = []
     let lost: u64 = 0
     if w.inner.len() > 0 {
-        let _ = (try w.inner[0].next_batch(mut w.events, wait_ms)).ok()
+        let _ = (try w.inner[0].next_batch(mut w.events, 0)).ok()
         lost += w.inner[0].take_overflow(mut w.overflows)
         for ev in w.events { if relevant(ev.path) { out.push(ev.path.clone()) } }
     }
@@ -91,8 +188,8 @@ pub fn relevant(path: str) -> bool {
     true
 }
 
-pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
-    let Watcher { inner, trees, .. } = w
+priv fn Native.close(move w: Native) needs { std.sys.Fs } {
+    let Native { inner, trees, .. } = w
     inner.drain_with { move raw => watch.Watch.close(move raw) }
     trees.drain_with { move raw => watch.Watch.close(move raw) }
 }

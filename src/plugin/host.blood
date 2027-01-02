@@ -86,7 +86,7 @@ priv fn log(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("hotfoot: $text")
 }
 
-pub fn run(control_in: i32, control_out: i32) -> u8 needs { std.sys.Host, std.os.Libc } {
+pub fn run(control_in: i32, control_out: i32, watcher: hotfoot.watcher.Watcher) -> u8 needs { std.sys.Host, std.os.Libc } {
     // git and hx must not hold the pipes open after the plugin ends.
     for fd in [control_in, control_out] {
         if (try std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)) is .Err(e) { log("cloexec($fd): ${e.code}") }
@@ -94,8 +94,6 @@ pub fn run(control_in: i32, control_out: i32) -> u8 needs { std.sys.Host, std.os
     let h = Host { control_in, control_out, inbox: std.bytes.Bytes.with_capacity(READ_CHUNK), scratch: std.bytes.Bytes.zeroed(READ_CHUNK) }
     let jobs: Vec<hotfoot.jobs.Job> = Vec.new_linear()
     defer hotfoot.jobs.abandon(move jobs)
-    let watcher = hotfoot.watcher.open()
-    defer hotfoot.watcher.Watcher.close(move watcher)
     let poll = try { std.sys.Poll.open()? } catch { e => { log("no poller: ${e.kind}"); return 1 } }
     defer { if (try std.sys.Poll.close(mut poll)) is .Err(e) { log("poller close: ${e.kind}") } }
     watch(mut poll, control_in, CONTROL, false)
@@ -119,7 +117,7 @@ pub fn run(control_in: i32, control_out: i32) -> u8 needs { std.sys.Host, std.os
         close_popups(mut h, mut jobs)
         for i in 0..h.apps.len() { if h.apps[i].moved_on() && hotfoot.jobs.has(jobs, i, .Show) { look_up(mut h, mut jobs, i) } }
         for i in 0..h.apps.len() { if h.apps[i].found { watcher.watch_repo(h.apps[i].repo) } }
-        poll_apps(mut h, mut jobs, mut watcher)
+        poll_apps(mut h, mut jobs, watcher)
         animate(mut h)
         redraw(mut h, mut poll)
         name_panes(mut h, mut jobs)
@@ -142,7 +140,7 @@ priv fn wait_for(h: Host, job: Option<u64>, watching: bool) -> Option<u64> {
     if !open { .None } else if watching { .Some(hotfoot.watcher.TICK_NS) } else { .Some(POLL_NS) }
 }
 
-priv fn poll_apps(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, mut watcher: hotfoot.watcher.Watcher) needs { std.sys.Host, std.os.Libc } {
+priv fn poll_apps(mut h: Host, mut jobs: Vec<hotfoot.jobs.Job>, watcher: hotfoot.watcher.Watcher) needs { std.sys.Host } {
     let now = std.sys.Clock.now()
     let changed = watcher.drain()
     if changed.len() > 0 {

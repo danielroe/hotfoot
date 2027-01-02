@@ -49,7 +49,7 @@ priv fn read_all(fd: i32) -> std.bytes.Bytes needs { std.os.Libc } {
 }
 
 test "host serves hello, block.create, terminal.open, block.close and shutdown over sockets" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer { let _ = try std.r#test.TempDir.close(move t) }
         let _ = hotfoot.history_tests.start(t.path())?
@@ -79,7 +79,14 @@ test "host serves hello, block.create, terminal.open, block.close and shutdown o
         write_all(in_w_fd, std.bytes.of_str("$msgs\n"))?
         std.sys.Net.close_quiet(std.os.from_raw(in_w_fd))
 
-        let code = hotfoot.host.run(in_r_fd, out_w_fd)
+        let held = std.sync.Latch.new(1)
+        let (code, waited) = hotfoot.watcher.beside(|| { let _ = held.wait_timeout(std.time.seconds(20)); hotfoot.watcher.open() }, { w =>
+            let began = std.sys.Clock.now()
+            let code = hotfoot.host.run(in_r_fd, out_w_fd, w)
+            held.count_down()
+            (code, std.sys.Clock.now() - began)
+        })
+        assert waited < 10_000_000_000
         std.sys.Net.close_quiet(std.os.from_raw(in_r_fd))
         std.sys.Net.close_quiet(std.os.from_raw(out_w_fd))
         assert code == 0
